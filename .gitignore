@@ -1,0 +1,19 @@
+## .NET & Visual Studio Ignore
+bin/
+obj/
+out/
+.vs/
+.vscode/
+.idea/
+*.user
+*.userosscache
+*.sln.docstates
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+*.nupkg
+*.snupkg
+TestResults/
+coverage/
+artifacts/

@@ -1,0 +1,94 @@
+using FluentAssertions;
+using RuntimeLens.Abstractions;
+using RuntimeLens.Abstractions.Models;
+using RuntimeLens.Exporters;
+using RuntimeLens.Options;
+using RuntimeLens.Storage;
+using Xunit;
+
+namespace RuntimeLens.UnitTests;
+
+public class StorageAndExportTests
+{
+    [Fact]
+    public async Task InMemoryStorage_ShouldEnforceMaxCapacityRingBuffer()
+    {
+        // Arrange
+        var storage = new InMemoryStorageProvider(new StorageOptions { MaxSnapshotsInMemory = 3 });
+
+        // Act
+        for (int i = 1; i <= 5; i++)
+        {
+            await storage.StoreAsync(new TraceSnapshot
+            {
+                TraceId = $"trace-{i}",
+                OperationName = $"Op-{i}"
+            });
+        }
+
+        var traces = await storage.GetTracesAsync(10);
+
+        // Assert
+        traces.Should().HaveCount(3);
+        traces.Select(t => t.TraceId).Should().Contain(new[] { "trace-5", "trace-4", "trace-3" });
+    }
+
+    [Fact]
+    public async Task QueryTracesAsync_ShouldSupportPaginationSortingAndSlowFilter()
+    {
+        // Arrange
+        var storage = new InMemoryStorageProvider(new StorageOptions { MaxSnapshotsInMemory = 100 });
+
+        for (int i = 1; i <= 30; i++)
+        {
+            await storage.StoreAsync(new TraceSnapshot
+            {
+                TraceId = $"t-{i}",
+                OperationName = $"Op-{i}",
+                DurationMs = i * 20.0, // 20ms to 600ms
+                StartTimestampUtc = DateTime.UtcNow.AddMinutes(i)
+            });
+        }
+
+        // Act 1: Query Page 1 with pageSize 10
+        var page1 = await storage.QueryTracesAsync(new TraceQueryOptions { Page = 1, PageSize = 10, SortBy = "Date", SortDescending = true });
+
+        // Act 2: Query Only Slow (>= 500ms)
+        var slowResults = await storage.QueryTracesAsync(new TraceQueryOptions { OnlySlow = true, SlowThresholdMs = 500.0 });
+
+        // Assert
+        page1.Items.Should().HaveCount(10);
+        page1.TotalCount.Should().Be(30);
+        page1.TotalPages.Should().Be(3);
+
+        slowResults.Items.Should().OnlyContain(t => t.DurationMs >= 500.0);
+    }
+
+    [Fact]
+    public async Task ExportProviders_ShouldGenerateValidOutput()
+    {
+        // Arrange
+        var snapshots = new List<TraceSnapshot>
+        {
+            new TraceSnapshot { TraceId = "t1", OperationName = "GET /api/test", DurationMs = 15.5, Category = "HTTP" }
+        };
+
+        var jsonExporter = new JsonExportProvider();
+        var csvExporter = new CsvExportProvider();
+
+        // Act
+        using var jsonStream = new MemoryStream();
+        await jsonExporter.ExportAsync(snapshots, jsonStream);
+        var jsonText = System.Text.Encoding.UTF8.GetString(jsonStream.ToArray());
+
+        using var csvStream = new MemoryStream();
+        await csvExporter.ExportAsync(snapshots, csvStream);
+        var csvText = System.Text.Encoding.UTF8.GetString(csvStream.ToArray());
+
+        // Assert
+        jsonText.Should().Contain("GET /api/test");
+        csvText.Should().Contain("GET /api/test");
+        csvText.Should().Contain("TraceId");
+        csvText.Should().Contain("OperationName");
+    }
+}

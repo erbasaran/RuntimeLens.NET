@@ -1,0 +1,16 @@
+<Solution>
+  <Folder Name="/samples/">
+    <Project Path="samples/AspNetCoreSample/AspNetCoreSample.csproj" />
+    <Project Path="samples/MinimalApiSample/MinimalApiSample.csproj" />
+  </Folder>
+  <Folder Name="/src/">
+    <Project Path="src/RuntimeLens.Abstractions/RuntimeLens.Abstractions.csproj" />
+    <Project Path="src/RuntimeLens.AspNetCore/RuntimeLens.AspNetCore.csproj" />
+    <Project Path="src/RuntimeLens.Dashboard/RuntimeLens.Dashboard.csproj" />
+    <Project Path="src/RuntimeLens/RuntimeLens.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/RuntimeLens.IntegrationTests/RuntimeLens.IntegrationTests.csproj" />
+    <Project Path="tests/RuntimeLens.UnitTests/RuntimeLens.UnitTests.csproj" />
+  </Folder>
+</Solution>

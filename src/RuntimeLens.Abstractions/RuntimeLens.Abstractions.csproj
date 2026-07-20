@@ -4,6 +4,8 @@
     <TargetFrameworks>netstandard2.0;net8.0;net9.0;net10.0</TargetFrameworks>
     <RootNamespace>RuntimeLens.Abstractions</RootNamespace>
     <AssemblyName>RuntimeLens.Abstractions</AssemblyName>
+    <Description>Core interfaces (IRuntimeLens, ISpanScope, IStorageProvider, IPlugin), data models, and contracts for RuntimeLens diagnostics and observability ecosystem.</Description>
+    <PackageTags>diagnostics;observability;profiling;performance;apm;telemetry;metrics;abstractions;interfaces;runtimelens</PackageTags>
   </PropertyGroup>
 
   <ItemGroup Condition="'$(TargetFramework)' == 'netstandard2.0'">

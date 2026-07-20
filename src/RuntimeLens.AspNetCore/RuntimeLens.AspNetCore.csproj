@@ -4,6 +4,8 @@
     <TargetFrameworks>net8.0;net9.0;net10.0</TargetFrameworks>
     <RootNamespace>RuntimeLens.AspNetCore</RootNamespace>
     <AssemblyName>RuntimeLens.AspNetCore</AssemblyName>
+    <Description>ASP.NET Core integration for RuntimeLens including telemetry middleware, DI extensions, [ProfileMethod] action filter, and DiagnosticSource tracking.</Description>
+    <PackageTags>diagnostics;observability;profiling;performance;apm;aspnetcore;telemetry;metrics;tracing;middleware;action-filter;runtimelens</PackageTags>
   </PropertyGroup>
 
   <ItemGroup>

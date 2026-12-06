@@ -94,4 +94,51 @@ public class StorageAndExportTests
         csvText.Should().Contain("TraceId");
         csvText.Should().Contain("OperationName");
     }
+
+    [Fact]
+    public async Task InMemoryStorage_GetTraceByIdAsync_ShouldResolveByTraceIdAndSpanId()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var storage = new InMemoryStorageProvider(new StorageOptions { MaxSnapshotsInMemory = 50 });
+
+        await storage.StoreAsync(new TraceSnapshot
+        {
+            TraceId = "root-trace-abc",
+            SpanId = "root-span-123",
+            OperationName = "GET /api/orders"
+        }, ct);
+
+        var bySpan = await storage.GetTraceByIdAsync("root-span-123", ct);
+        var byTrace = await storage.GetTraceByIdAsync("root-trace-abc", ct);
+        var missing = await storage.GetTraceByIdAsync("non-existent", ct);
+
+        bySpan.Should().NotBeNull();
+        byTrace.Should().NotBeNull();
+        byTrace!.SpanId.Should().Be("root-span-123");
+        missing.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task QueryTracesAsync_ShouldFilterByCategoryAndOnlyErrors()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var storage = new InMemoryStorageProvider(new StorageOptions { MaxSnapshotsInMemory = 50 });
+
+        await storage.StoreAsync(new TraceSnapshot { TraceId = "t1", SpanId = "s1", OperationName = "GET /ok", Category = "HTTP" }, ct);
+        await storage.StoreAsync(new TraceSnapshot
+        {
+            TraceId = "t2",
+            SpanId = "s2",
+            OperationName = "GET /fail",
+            Category = "HTTP",
+            Exception = new DiagnosticExceptionInfo { Type = "System.Exception", Message = "Boom" }
+        }, ct);
+        await storage.StoreAsync(new TraceSnapshot { TraceId = "t3", SpanId = "s3", OperationName = "SELECT 1", Category = "SQL" }, ct);
+
+        var sqlOnly = await storage.QueryTracesAsync(new TraceQueryOptions { Category = "SQL" }, ct);
+        var errorsOnly = await storage.QueryTracesAsync(new TraceQueryOptions { OnlyErrors = true }, ct);
+
+        sqlOnly.Items.Should().ContainSingle(t => t.TraceId == "t3");
+        errorsOnly.Items.Should().ContainSingle(t => t.TraceId == "t2");
+    }
 }

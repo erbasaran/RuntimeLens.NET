@@ -70,7 +70,7 @@ public sealed class InMemoryStorageProvider : IStorageProvider
                 s.Tags.Any(t => t.Key.Contains(q, StringComparison.OrdinalIgnoreCase) || t.Value.Contains(q, StringComparison.OrdinalIgnoreCase))
             );
         }
-        else
+        else if (string.IsNullOrWhiteSpace(queryOptions.Category))
         {
             // Default trace view: Root transaction spans only
             var roots = filtered.Where(s => string.IsNullOrEmpty(s.ParentSpanId)).ToList();
@@ -80,10 +80,23 @@ public sealed class InMemoryStorageProvider : IStorageProvider
             }
         }
 
-        // 2. Slow Requests Filter
+        // 2. Category Filter
+        if (!string.IsNullOrWhiteSpace(queryOptions.Category))
+        {
+            var cat = queryOptions.Category.Trim();
+            filtered = filtered.Where(s => s.Category.Equals(cat, StringComparison.OrdinalIgnoreCase));
+        }
+
+        // 3. Slow Requests Filter
         if (queryOptions.OnlySlow)
         {
             filtered = filtered.Where(s => s.DurationMs >= queryOptions.SlowThresholdMs);
+        }
+
+        // 4. Errors Filter
+        if (queryOptions.OnlyErrors)
+        {
+            filtered = filtered.Where(s => s.Exception != null);
         }
 
         // 3. Sorting
@@ -115,8 +128,21 @@ public sealed class InMemoryStorageProvider : IStorageProvider
 
     public ValueTask<TraceSnapshot?> GetTraceByIdAsync(string traceId, CancellationToken cancellationToken = default)
     {
-        _index.TryGetValue(traceId, out var snapshot);
-        return new ValueTask<TraceSnapshot?>(snapshot);
+        if (string.IsNullOrWhiteSpace(traceId))
+        {
+            return new ValueTask<TraceSnapshot?>((TraceSnapshot?)null);
+        }
+
+        if (_index.TryGetValue(traceId, out var snapshot))
+        {
+            return new ValueTask<TraceSnapshot?>(snapshot);
+        }
+
+        var match = _snapshots.FirstOrDefault(s =>
+            s.TraceId.Equals(traceId, StringComparison.OrdinalIgnoreCase) && string.IsNullOrEmpty(s.ParentSpanId))
+            ?? _snapshots.FirstOrDefault(s => s.TraceId.Equals(traceId, StringComparison.OrdinalIgnoreCase));
+
+        return new ValueTask<TraceSnapshot?>(match);
     }
 
     public ValueTask<IReadOnlyList<TraceSnapshot>> SearchTracesAsync(string query, CancellationToken cancellationToken = default)

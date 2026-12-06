@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Options;
 using RuntimeLens.Abstractions;
@@ -64,12 +65,14 @@ public sealed class RuntimeLensMiddleware
         scope.AddTag("http.path", path);
         scope.AddTag("correlation.id", correlationId!);
 
+        var startTimestamp = Stopwatch.GetTimestamp();
         try
         {
             await _next(context).ConfigureAwait(false);
-            
+
+            var elapsedMs = Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds;
             scope.AddTag("http.status_code", context.Response.StatusCode.ToString());
-            scope.RecordMetric("http.request.duration", context.Response.StatusCode, "ms");
+            scope.RecordMetric("http.request.duration", Math.Round(elapsedMs, 2), "ms");
         }
         catch (Exception ex)
         {

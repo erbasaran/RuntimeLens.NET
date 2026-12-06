@@ -40,7 +40,9 @@ public static class RuntimeLensServiceCollectionExtensions
             opts.Storage.FilePath = options.Storage.FilePath;
             opts.Storage.AutoFlushIntervalMs = options.Storage.AutoFlushIntervalMs;
             opts.Filters.SlowRequestThresholdMs = options.Filters.SlowRequestThresholdMs;
-            
+            opts.Filters.TrackDashboardRequests = options.Filters.TrackDashboardRequests;
+            opts.Filters.DashboardRoutePrefix = options.Filters.DashboardRoutePrefix;
+
             foreach (var ns in options.Filters.IgnoredNamespaces) opts.Filters.IgnoreNamespace(ns);
             foreach (var path in options.Filters.IgnoredPaths) opts.Filters.IgnorePath(path);
         });

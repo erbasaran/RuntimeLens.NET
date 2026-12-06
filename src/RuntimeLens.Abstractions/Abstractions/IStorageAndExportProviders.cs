@@ -20,7 +20,9 @@ public sealed class PagedQueryResult<T>
 public sealed class TraceQueryOptions
 {
     public string Query { get; set; } = string.Empty;
+    public string Category { get; set; } = string.Empty;
     public bool OnlySlow { get; set; } = false;
+    public bool OnlyErrors { get; set; } = false;
     public double SlowThresholdMs { get; set; } = 500.0;
     public string SortBy { get; set; } = "Date"; // "Date", "Duration", "Memory"
     public bool SortDescending { get; set; } = true;

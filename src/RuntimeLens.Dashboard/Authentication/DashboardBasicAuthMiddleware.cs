@@ -1,4 +1,5 @@
 using System.Net.Http.Headers;
+using System.Security.Cryptography;
 using System.Text;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Options;
@@ -32,18 +33,35 @@ public sealed class DashboardBasicAuthMiddleware
         if (context.Request.Headers.TryGetValue("Authorization", out var authHeader) &&
             AuthenticationHeaderValue.TryParse(authHeader, out var headerValue) &&
             "Basic".Equals(headerValue.Scheme, StringComparison.OrdinalIgnoreCase) &&
-            headerValue.Parameter != null)
+            !string.IsNullOrWhiteSpace(headerValue.Parameter))
         {
-            var credentials = Encoding.UTF8.GetString(Convert.FromBase64String(headerValue.Parameter)).Split(':', 2);
-            if (credentials.Length == 2 && credentials[0] == _options.Authentication.Username && credentials[1] == _options.Authentication.Password)
+            try
             {
-                await _next(context).ConfigureAwait(false);
-                return;
+                var decoded = Encoding.UTF8.GetString(Convert.FromBase64String(headerValue.Parameter));
+                var credentials = decoded.Split(':', 2);
+                if (credentials.Length == 2 &&
+                    FixedTimeEquals(credentials[0], _options.Authentication.Username) &&
+                    FixedTimeEquals(credentials[1], _options.Authentication.Password))
+                {
+                    await _next(context).ConfigureAwait(false);
+                    return;
+                }
+            }
+            catch (FormatException)
+            {
+                // Malformed Base64 credentials -> fall through to 401 Unauthorized
             }
         }
 
         context.Response.StatusCode = StatusCodes.Status401Unauthorized;
         context.Response.Headers["WWW-Authenticate"] = "Basic realm=\"RuntimeLens Dashboard\"";
         await context.Response.WriteAsync("Unauthorized").ConfigureAwait(false);
+    }
+
+    private static bool FixedTimeEquals(string left, string right)
+    {
+        var leftBytes = Encoding.UTF8.GetBytes(left ?? string.Empty);
+        var rightBytes = Encoding.UTF8.GetBytes(right ?? string.Empty);
+        return CryptographicOperations.FixedTimeEquals(leftBytes, rightBytes);
     }
 }

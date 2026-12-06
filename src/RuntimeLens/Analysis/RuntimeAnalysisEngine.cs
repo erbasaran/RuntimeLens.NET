@@ -15,9 +15,13 @@ public sealed class RuntimeAnalysisEngine : IRuntimeAnalysisEngine
     private readonly ConcurrentBag<IAlertRule> _alertRules = new();
     private readonly ConcurrentQueue<DiagnosticAlert> _activeAlerts = new();
 
-    public RuntimeAnalysisEngine()
+    public RuntimeAnalysisEngine() : this(500.0)
     {
-        RegisterAlertRule(new SlowRequestDiagnosticsRule());
+    }
+
+    public RuntimeAnalysisEngine(double slowRequestThresholdMs)
+    {
+        RegisterAlertRule(new SlowRequestDiagnosticsRule(slowRequestThresholdMs > 0 ? slowRequestThresholdMs : 500.0));
         RegisterAlertRule(new HighMemoryDiagnosticsRule());
         RegisterAlertRule(new HighGcDiagnosticsRule());
     }

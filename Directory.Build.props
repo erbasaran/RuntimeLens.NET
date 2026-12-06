@@ -7,7 +7,7 @@
     <_IsTestProject>$(_NormalizedProjectDir.Contains('/tests/'))</_IsTestProject>
 
     <!-- Solution Version -->
-    <Version>1.0.2</Version>
+    <Version>1.0.3</Version>
 
     <!-- Code Quality & Compiler Strictness -->
     <LangVersion>latest</LangVersion>

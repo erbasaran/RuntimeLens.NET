@@ -26,6 +26,7 @@ public sealed class RuntimeLensEngine : IRuntimeLens, IAsyncDisposable
 
     public IStorageProvider Storage => _storageProvider;
     public IRuntimeAnalysisEngine Analysis => _analysisEngine;
+    public RuntimeLensOptions Options => _options;
 
     public RuntimeLensEngine(IOptions<RuntimeLensOptions> options, IStorageProvider? storageProvider = null, IRuntimeAnalysisEngine? analysisEngine = null)
     {
@@ -33,7 +34,7 @@ public sealed class RuntimeLensEngine : IRuntimeLens, IAsyncDisposable
         _storageProvider = storageProvider ?? (_options.Storage.Mode == StorageMode.File
             ? new FileStorageProvider(_options.Storage)
             : new InMemoryStorageProvider(_options.Storage));
-        _analysisEngine = analysisEngine ?? new RuntimeAnalysisEngine();
+        _analysisEngine = analysisEngine ?? new RuntimeAnalysisEngine(_options.Filters.SlowRequestThresholdMs);
 
         // Bounded channel with DropOldest for predictable memory usage
         _channel = Channel.CreateBounded<TraceSnapshot>(new BoundedChannelOptions(10000)
@@ -48,11 +49,6 @@ public sealed class RuntimeLensEngine : IRuntimeLens, IAsyncDisposable
 
     public ISpanScope StartScope(string operationName, string category = "Custom")
     {
-        if (_options.Filters.IgnoredNamespaces.Any(ns => operationName.StartsWith(ns, StringComparison.OrdinalIgnoreCase)))
-        {
-            // Filter out ignored namespaces
-        }
-
         var parentScope = _activeScope.Value;
         var scope = new RuntimeLensScope(this, operationName, category, parentScope?.TraceId, parentScope?.SpanId, parentScope);
         
@@ -93,6 +89,14 @@ public sealed class RuntimeLensEngine : IRuntimeLens, IAsyncDisposable
     public void CaptureSnapshot(TraceSnapshot snapshot)
     {
         if (snapshot is null) return;
+
+        // Apply namespace filter
+        if (_options.Filters.IgnoredNamespaces.Count > 0 &&
+            !string.IsNullOrEmpty(snapshot.OperationName) &&
+            _options.Filters.IgnoredNamespaces.Any(ns => snapshot.OperationName.StartsWith(ns, StringComparison.OrdinalIgnoreCase)))
+        {
+            return;
+        }
 
         // Apply sampling strategy
         if (_options.Sampling.Rate < 1.0 && RuntimeHelper.GetRandomDouble() > _options.Sampling.Rate)

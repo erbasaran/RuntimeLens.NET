@@ -301,17 +301,17 @@ public class SlackAlertPlugin : IPlugin
 
 ## Dashboard Features
 
-The embedded dashboard provides a rich diagnostic experience:
+The embedded, zero-CDN, fully responsive dashboard delivers an enterprise-grade observability experience across desktop, tablet, and mobile viewports:
 
-- **Overview Cards** — Total traces, average latency, active alerts, memory allocation summary
-- **Trace Table** — Server-side paged query API (10, 25, 50, 100 per page) with sorting (Date, Duration, Memory)
-- **Slow Query Filter** — `🐢 Slow Only` toggle for filtering slow operations
-- **Auto-Refresh** — Configurable polling intervals (5s, 10s, 30s, 60s)
-- **Trace Detail Modal** — Call tree hierarchy, flame graph, tags/metadata badges, thread info, exception details
-- **Alert Modal** — Deduplicated alerts with severity indicators and `View Trace →` navigation links
-- **Global Search** — Instant filtering by operation name, trace ID, category, tag keys/values, or exception messages
-- **Dark/Light Theme** — User-toggleable theme with smooth transitions
-- **JSON & CSV Export** — One-click download of all captured traces
+- **Executive KPI Bento** — Total traces, average latency with **P50 / P95 / P99** percentiles, error rate %, active alerts, and memory allocation summary
+- **Live Request Latency Timeline** — Interactive zero-dependency SVG chart with slow-threshold reference line, hover tooltips, and click-to-inspect drilldown
+- **Slowest Endpoints & Runtime Health** — Ranked slowest operations plus live `.NET` GC Heap, Working Set, ThreadPool count, Gen 0/1/2 totals, and process uptime
+- **Trace Explorer (Table + Mobile Cards)** — Server-side paginated API (`10–100` per page) with dynamic category pills, `Slow Only` & `Errors Only` toggles, sort field/direction, and adaptive card view on mobile screens
+- **Side-by-Side Trace Comparison** — Select any two traces to compare latency, memory, GC, and exception deltas powered by `SnapshotComparer`
+- **Trace Detail Inspector** — Overview metadata, recursive Call Tree with self/total time, multi-level interactive Flame Graph, copyable Tags & custom Metrics table, and Exception/Log viewer
+- **Alert Center** — Deduplicated alerts with severity indicators, direct `Inspect Trace →` navigation across all pages, and one-click clear
+- **Live Theme & Localization** — Instant Dark/Light theme and EN/TR language switching persisted in browser storage, plus keyboard shortcuts (`/`, `R`, `T`, `Esc`)
+- **JSON & CSV Export** — One-click streaming download of captured traces
 
 ---
 
@@ -321,22 +321,29 @@ All endpoints are relative to the configured `RoutePrefix` (default: `/runtimele
 
 | Endpoint | Method | Description |
 |---|---|---|
-| `/{prefix}` | `GET` | Serves the embedded dashboard HTML UI. |
-| `/{prefix}/api/overview` | `GET` | Returns overview statistics (total traces, avg latency, active alerts, memory). |
-| `/{prefix}/api/traces` | `GET` | Paginated trace query with search, sorting, and slow-only filtering. |
+| `/{prefix}` | `GET` | Serves the embedded responsive dashboard HTML UI. |
+| `/{prefix}/api/overview` | `GET` | Returns overview KPIs, P50/P95/P99 latency percentiles, error rate, category breakdown, top slow endpoints, timeline data, and live .NET runtime health. |
+| `/{prefix}/api/traces` | `GET` | Paginated trace query with search, category, slow-only, errors-only, and sorting filters. |
+| `/{prefix}/api/traces/{id}` | `GET` | Retrieves a single trace snapshot by `TraceId` or `SpanId`. |
+| `/{prefix}/api/compare` | `GET` | Compares two trace snapshots (`?baseId=...&targetId=...`) using `SnapshotComparer`. |
 | `/{prefix}/api/alerts` | `GET` | Returns active diagnostic alerts with severity and trace correlation. |
-| `/{prefix}/api/export/json` | `GET` | Downloads all traces as a JSON attachment. |
-| `/{prefix}/api/export/csv` | `GET` | Downloads all traces as a 14-column CSV attachment. |
+| `/{prefix}/api/alerts/clear` | `POST` | Clears all active diagnostic alerts. |
+| `/{prefix}/api/clear` | `POST` | Clears all stored traces and active diagnostic alerts. |
+| `/{prefix}/api/export/json` | `GET` | Downloads captured traces as a JSON attachment. |
+| `/{prefix}/api/export/csv` | `GET` | Downloads captured traces as a 14-column CSV attachment. |
 
 ### Trace Query Parameters
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
 | `query` | `string` | `""` | Search filter (operation name, trace ID, category, tags, exceptions). |
+| `category` | `string` | `""` | Exact category filter (e.g., `HTTP`, `SQL`, `Database`, `API`). |
 | `page` | `int` | `1` | Page number. |
 | `pageSize` | `int` | `25` | Items per page (5–100). |
-| `onlySlow` | `bool` | `false` | Filter only slow operations. |
+| `onlySlow` | `bool` | `false` | Filter only operations exceeding `SlowRequestThresholdMs`. |
+| `onlyErrors` | `bool` | `false` | Filter only traces with captured exceptions. |
 | `sortBy` | `string` | `"Date"` | Sort field: `Date`, `Duration`, or `Memory`. |
+| `sortDesc` | `bool` | `true` | Sort descending (`true`) or ascending (`false`). |
 
 ---
 

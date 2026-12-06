@@ -20,6 +20,7 @@ public class FileStorageTests : IDisposable
     [Fact]
     public async Task FileStorageProvider_ShouldPersistAndReloadTracesFromDisk()
     {
+        var ct = TestContext.Current.CancellationToken;
         var options = new StorageOptions
         {
             Mode = StorageMode.File,
@@ -40,9 +41,9 @@ public class FileStorageTests : IDisposable
                 MemoryAllocatedBytes = 4096
             };
 
-            await provider1.StoreAsync(snapshot);
+            await provider1.StoreAsync(snapshot, ct);
 
-            var traces = await provider1.GetTracesAsync();
+            var traces = await provider1.GetTracesAsync(cancellationToken: ct);
             Assert.Single(traces);
             Assert.Equal("test-trace-001", traces[0].TraceId);
         }
@@ -53,16 +54,16 @@ public class FileStorageTests : IDisposable
         // 2. Simulate Application Restart: Instantiate new provider loading from the same file
         using (var provider2 = new FileStorageProvider(options))
         {
-            var reloadedTraces = await provider2.GetTracesAsync();
+            var reloadedTraces = await provider2.GetTracesAsync(cancellationToken: ct);
             Assert.Single(reloadedTraces);
             Assert.Equal("test-trace-001", reloadedTraces[0].TraceId);
             Assert.Equal("POST /api/orders/checkout", reloadedTraces[0].OperationName);
             Assert.Equal(120.5, reloadedTraces[0].DurationMs);
 
             // 3. Clear storage
-            await provider2.ClearAsync();
+            await provider2.ClearAsync(ct);
 
-            var clearedTraces = await provider2.GetTracesAsync();
+            var clearedTraces = await provider2.GetTracesAsync(cancellationToken: ct);
             Assert.Empty(clearedTraces);
         }
 

@@ -1,4 +1,4 @@
-using FluentAssertions;
+using AwesomeAssertions;
 using Microsoft.Extensions.Options;
 using RuntimeLens.Abstractions;
 using RuntimeLens.Options;
@@ -32,16 +32,17 @@ public class EngineAndScopeTests
         var engine = new RuntimeLensEngine(options);
 
         // Act
+        var ct = TestContext.Current.CancellationToken;
         using (var scope = engine.StartScope("MemoryOp"))
         {
             scope.AddTag("environment", "test");
             scope.RecordMetric("execution_step", 1.0, "step");
-            await Task.Delay(50);
+            await Task.Delay(50, ct);
         }
 
         // Allow background queue to process
-        await Task.Delay(100);
-        var traces = await engine.Storage.GetTracesAsync(10);
+        await Task.Delay(100, ct);
+        var traces = await engine.Storage.GetTracesAsync(10, cancellationToken: ct);
 
         // Assert
         traces.Should().NotBeEmpty();
@@ -59,12 +60,13 @@ public class EngineAndScopeTests
         var engine = new RuntimeLensEngine(Microsoft.Extensions.Options.Options.Create(opts));
 
         // Act
+        var ct = TestContext.Current.CancellationToken;
         using (var scope = engine.StartScope("DroppedOp"))
         {
         }
 
-        await Task.Delay(100);
-        var traces = await engine.Storage.GetTracesAsync(10);
+        await Task.Delay(100, ct);
+        var traces = await engine.Storage.GetTracesAsync(10, cancellationToken: ct);
 
         // Assert
         traces.Should().BeEmpty();

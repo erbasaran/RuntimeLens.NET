@@ -1,4 +1,4 @@
-using FluentAssertions;
+using AwesomeAssertions;
 using RuntimeLens.Abstractions.Models;
 using RuntimeLens.Analysis;
 using RuntimeLens.Analysis.Rules;

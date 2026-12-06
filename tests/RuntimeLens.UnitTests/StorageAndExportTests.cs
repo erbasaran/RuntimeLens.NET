@@ -1,4 +1,4 @@
-using FluentAssertions;
+using AwesomeAssertions;
 using RuntimeLens.Abstractions;
 using RuntimeLens.Abstractions.Models;
 using RuntimeLens.Exporters;
@@ -17,16 +17,17 @@ public class StorageAndExportTests
         var storage = new InMemoryStorageProvider(new StorageOptions { MaxSnapshotsInMemory = 3 });
 
         // Act
+        var ct = TestContext.Current.CancellationToken;
         for (int i = 1; i <= 5; i++)
         {
             await storage.StoreAsync(new TraceSnapshot
             {
                 TraceId = $"trace-{i}",
                 OperationName = $"Op-{i}"
-            });
+            }, ct);
         }
 
-        var traces = await storage.GetTracesAsync(10);
+        var traces = await storage.GetTracesAsync(10, cancellationToken: ct);
 
         // Assert
         traces.Should().HaveCount(3);
@@ -39,6 +40,7 @@ public class StorageAndExportTests
         // Arrange
         var storage = new InMemoryStorageProvider(new StorageOptions { MaxSnapshotsInMemory = 100 });
 
+        var ct = TestContext.Current.CancellationToken;
         for (int i = 1; i <= 30; i++)
         {
             await storage.StoreAsync(new TraceSnapshot
@@ -47,14 +49,14 @@ public class StorageAndExportTests
                 OperationName = $"Op-{i}",
                 DurationMs = i * 20.0, // 20ms to 600ms
                 StartTimestampUtc = DateTime.UtcNow.AddMinutes(i)
-            });
+            }, ct);
         }
 
         // Act 1: Query Page 1 with pageSize 10
-        var page1 = await storage.QueryTracesAsync(new TraceQueryOptions { Page = 1, PageSize = 10, SortBy = "Date", SortDescending = true });
+        var page1 = await storage.QueryTracesAsync(new TraceQueryOptions { Page = 1, PageSize = 10, SortBy = "Date", SortDescending = true }, ct);
 
         // Act 2: Query Only Slow (>= 500ms)
-        var slowResults = await storage.QueryTracesAsync(new TraceQueryOptions { OnlySlow = true, SlowThresholdMs = 500.0 });
+        var slowResults = await storage.QueryTracesAsync(new TraceQueryOptions { OnlySlow = true, SlowThresholdMs = 500.0 }, ct);
 
         // Assert
         page1.Items.Should().HaveCount(10);
@@ -77,12 +79,13 @@ public class StorageAndExportTests
         var csvExporter = new CsvExportProvider();
 
         // Act
+        var ct = TestContext.Current.CancellationToken;
         using var jsonStream = new MemoryStream();
-        await jsonExporter.ExportAsync(snapshots, jsonStream);
+        await jsonExporter.ExportAsync(snapshots, jsonStream, ct);
         var jsonText = System.Text.Encoding.UTF8.GetString(jsonStream.ToArray());
 
         using var csvStream = new MemoryStream();
-        await csvExporter.ExportAsync(snapshots, csvStream);
+        await csvExporter.ExportAsync(snapshots, csvStream, ct);
         var csvText = System.Text.Encoding.UTF8.GetString(csvStream.ToArray());
 
         // Assert

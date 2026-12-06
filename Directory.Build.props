@@ -1,18 +1,15 @@
 <Project>
   <PropertyGroup>
-    <!-- Basic Metadata -->
-    <Version>1.0.1</Version>
-    <Authors>Ramazan Erbasaran</Authors>
-		<Copyright>Copyright © 2026 Ramazan Erbasaran</Copyright>
-    <Product>RuntimeLens</Product>
-    <Description>Enterprise-grade, ultra-high-performance runtime diagnostics and observability platform for .NET applications.</Description>
-    <PackageTags>diagnostics;observability;profiling;performance;apm;aspnetcore;telemetry;metrics;flamegraph;tracing</PackageTags>
-    <PackageLicenseExpression>MIT</PackageLicenseExpression>
-    <RepositoryUrl>https://github.com/erbasaran/RuntimeLens.NET</RepositoryUrl>
-    <RepositoryType>git</RepositoryType>
-    <PackageProjectUrl>https://github.com/erbasaran/RuntimeLens.NET</PackageProjectUrl>
-    
-    <!-- Code Quality & Strictness -->
+    <!-- Project Classification (Cross-Platform, Case-Insensitive Path Detection) -->
+    <_NormalizedProjectDir>$([System.String]::Copy('$(MSBuildProjectDirectory)').Replace('\', '/').ToLowerInvariant())/</_NormalizedProjectDir>
+    <_IsLibraryProject>$(_NormalizedProjectDir.Contains('/src/'))</_IsLibraryProject>
+    <_IsSampleProject>$(_NormalizedProjectDir.Contains('/samples/'))</_IsSampleProject>
+    <_IsTestProject>$(_NormalizedProjectDir.Contains('/tests/'))</_IsTestProject>
+
+    <!-- Solution Version -->
+    <Version>1.0.2</Version>
+
+    <!-- Code Quality & Compiler Strictness -->
     <LangVersion>latest</LangVersion>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
@@ -20,26 +17,66 @@
     <EnableNETAnalyzers>true</EnableNETAnalyzers>
     <AnalysisLevel>latest</AnalysisLevel>
     <EnforceCodeStyleInBuild>true</EnforceCodeStyleInBuild>
+    <Deterministic>true</Deterministic>
+    <ContinuousIntegrationBuild Condition="'$(CI)' == 'true'">true</ContinuousIntegrationBuild>
+
+    <!-- NuGet Security Auditing (Direct & Transitive) -->
+    <NuGetAudit>true</NuGetAudit>
+    <NuGetAuditLevel>low</NuGetAuditLevel>
+    <NuGetAuditMode>all</NuGetAuditMode>
+  </PropertyGroup>
+
+  <!-- Packable Library Projects (src/*) -->
+  <PropertyGroup Condition="'$(_IsLibraryProject)' == 'true'">
+    <!-- Package Metadata -->
+    <Authors>Ramazan Erbasaran</Authors>
+    <Copyright>Copyright © 2026 Ramazan Erbasaran</Copyright>
+    <Product>RuntimeLens</Product>
+    <Description>Enterprise-grade, ultra-high-performance runtime diagnostics and observability platform for .NET applications.</Description>
+    <PackageTags>diagnostics;observability;profiling;performance;apm;aspnetcore;telemetry;metrics;flamegraph;tracing</PackageTags>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <RepositoryUrl>https://github.com/erbasaran/RuntimeLens.NET</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageProjectUrl>https://github.com/erbasaran/RuntimeLens.NET</PackageProjectUrl>
+
+    <!-- Documentation & NuGet Symbols -->
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <NoWarn>$(NoWarn);1591</NoWarn>
-
-    <!-- NuGet & Symbol Settings -->
+    <IsPackable>true</IsPackable>
+    <GeneratePackageOnBuild Condition="'$(Configuration)' == 'Release'">true</GeneratePackageOnBuild>
     <PublishRepositoryUrl>true</PublishRepositoryUrl>
     <EmbedUntrackedSources>true</EmbedUntrackedSources>
     <IncludeSymbols>true</IncludeSymbols>
     <SymbolPackageFormat>snupkg</SymbolPackageFormat>
-    <Deterministic>true</Deterministic>
     <PackageReadmeFile>README.md</PackageReadmeFile>
-		<PackageIcon>icon.png</PackageIcon>
+    <PackageIcon>icon.png</PackageIcon>
+  </PropertyGroup>
 
-    <!-- Trimming & AOT Compatibility -->
+  <!-- Trimming & NativeAOT Compatibility (Modern .NET TFMs Only) -->
+  <PropertyGroup Condition="'$(_IsLibraryProject)' == 'true' And '$(TargetFramework)' != '' And $([MSBuild]::IsTargetFrameworkCompatible('$(TargetFramework)', 'net6.0'))">
     <IsTrimmable>true</IsTrimmable>
     <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
     <EnableAOTAnalyzer>true</EnableAOTAnalyzer>
   </PropertyGroup>
 
-  <!-- Include README.md in NuGet packages -->
-  <ItemGroup>
+  <!-- Non-Packable Projects (samples/* and tests/*) -->
+  <PropertyGroup Condition="'$(_IsLibraryProject)' != 'true'">
+    <IsPackable>false</IsPackable>
+    <WarnOnPackingNonPackableProject>false</WarnOnPackingNonPackableProject>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <IsTrimmable>false</IsTrimmable>
+    <EnableTrimAnalyzer>false</EnableTrimAnalyzer>
+    <EnableAOTAnalyzer>false</EnableAOTAnalyzer>
+  </PropertyGroup>
+
+  <!-- Test Projects (xUnit v3 + Microsoft.Testing.Platform) -->
+  <PropertyGroup Condition="'$(_IsTestProject)' == 'true'">
+    <OutputType>Exe</OutputType>
+    <UseMicrosoftTestingPlatformRunner>true</UseMicrosoftTestingPlatformRunner>
+  </PropertyGroup>
+
+  <!-- Include README.md & Package Icon in NuGet Packages -->
+  <ItemGroup Condition="'$(_IsLibraryProject)' == 'true'">
     <None Include="README.md" Pack="true" PackagePath="\" Condition="Exists('README.md')" />
     <None Include="$(MSBuildThisFileDirectory)README.md" Pack="true" PackagePath="\" Condition="!Exists('README.md')" />
     <None Include="$(MSBuildThisFileDirectory)icon.png" Pack="true" PackagePath="\" />

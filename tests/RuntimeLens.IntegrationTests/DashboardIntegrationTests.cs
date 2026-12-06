@@ -1,5 +1,5 @@
 using System.Net;
-using FluentAssertions;
+using AwesomeAssertions;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Xunit;
 
@@ -18,11 +18,12 @@ public class DashboardIntegrationTests : IClassFixture<WebApplicationFactory<Pro
     public async Task GetDashboard_ShouldReturnHtmlPage()
     {
         // Act
-        var response = await _client.GetAsync("/runtimelens");
+        var ct = TestContext.Current.CancellationToken;
+        var response = await _client.GetAsync("/runtimelens", ct);
 
         // Assert
         response.StatusCode.Should().Be(HttpStatusCode.OK);
-        var html = await response.Content.ReadAsStringAsync();
+        var html = await response.Content.ReadAsStringAsync(ct);
         html.Should().Contain("RuntimeLens");
         html.Should().Contain("<html");
     }
@@ -31,11 +32,12 @@ public class DashboardIntegrationTests : IClassFixture<WebApplicationFactory<Pro
     public async Task GetOverviewApi_ShouldReturnValidJsonResponse()
     {
         // Act
-        var response = await _client.GetAsync("/runtimelens/api/overview");
+        var ct = TestContext.Current.CancellationToken;
+        var response = await _client.GetAsync("/runtimelens/api/overview", ct);
 
         // Assert
         response.StatusCode.Should().Be(HttpStatusCode.OK);
-        var content = await response.Content.ReadAsStringAsync();
+        var content = await response.Content.ReadAsStringAsync(ct);
         content.Should().Contain("totalTraces");
         content.Should().Contain("avgLatencyMs");
     }
@@ -44,7 +46,7 @@ public class DashboardIntegrationTests : IClassFixture<WebApplicationFactory<Pro
     public async Task ApiEndpoint_ShouldInjectCorrelationHeaders()
     {
         // Act
-        var response = await _client.GetAsync("/api/diagnostics/fast");
+        var response = await _client.GetAsync("/api/diagnostics/fast", TestContext.Current.CancellationToken);
 
         // Assert
         response.StatusCode.Should().Be(HttpStatusCode.OK);

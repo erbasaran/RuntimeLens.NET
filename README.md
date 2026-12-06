@@ -5,6 +5,10 @@
 
 **RuntimeLens** is a high-performance runtime diagnostics and observability platform for .NET applications. It helps developers understand application behavior, track execution bottlenecks, inspect memory allocations, analyze GC spikes, and troubleshoot production issues — all with zero application downtime and minimal configuration.
 
+<p align="center">
+  <img src="docs/assets/dashboard-overview.png" alt="RuntimeLens Embedded Web Dashboard" width="100%" />
+</p>
+
 ---
 
 ## Why RuntimeLens?

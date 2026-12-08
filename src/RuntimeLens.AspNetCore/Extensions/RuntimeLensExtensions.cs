@@ -1,3 +1,4 @@
+using System.Reflection;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.DependencyInjection;
@@ -5,11 +6,14 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using RuntimeLens.Abstractions;
+using RuntimeLens.Analysis;
 using RuntimeLens.AspNetCore.Background;
 using RuntimeLens.AspNetCore.Filters;
 using RuntimeLens.AspNetCore.Middleware;
 using RuntimeLens.Collectors;
+using RuntimeLens.Metrics;
 using RuntimeLens.Options;
+using RuntimeLens.Security;
 using RuntimeLens.Storage;
 
 namespace RuntimeLens.AspNetCore.Extensions;
@@ -17,54 +21,130 @@ namespace RuntimeLens.AspNetCore.Extensions;
 public static class RuntimeLensServiceCollectionExtensions
 {
     /// <summary>
-    /// Adds RuntimeLens runtime diagnostics and observability services to the DI container.
+    /// Adds RuntimeLens observability, APM, structured logging, metrics, and diagnostics services to DI.
     /// </summary>
     public static IServiceCollection AddRuntimeLens(this IServiceCollection services, Action<RuntimeLensOptions>? configureOptions = null)
     {
         if (services is null) throw new ArgumentNullException(nameof(services));
 
-        var options = new RuntimeLensOptions();
-        configureOptions?.Invoke(options);
+        var defaultServiceName = Assembly.GetEntryAssembly()?.GetName().Name ?? "RuntimeLensApp";
+        var defaultEnv = Environment.GetEnvironmentVariable("ASPNETCORE_ENVIRONMENT")
+            ?? Environment.GetEnvironmentVariable("DOTNET_ENVIRONMENT")
+            ?? "Production";
 
-        services.Configure<RuntimeLensOptions>(opts =>
+        services.AddOptions<RuntimeLensOptions>()
+            .Configure(opts =>
+            {
+                opts.ServiceName = defaultServiceName;
+                opts.Environment = defaultEnv;
+                opts.InstanceId = Environment.MachineName;
+                configureOptions?.Invoke(opts);
+            });
+
+        services.TryAddSingleton<IDataMasker>(sp =>
         {
-            opts.EnableDashboard = options.EnableDashboard;
-            opts.EnableSqlTracking = options.EnableSqlTracking;
-            opts.EnableHttpTracking = options.EnableHttpTracking;
-            opts.EnableRedisTracking = options.EnableRedisTracking;
-            opts.EnableMemoryTracking = options.EnableMemoryTracking;
-            opts.EnableGcTracking = options.EnableGcTracking;
-            opts.Sampling.Rate = options.Sampling.Rate;
-            opts.Storage.Mode = options.Storage.Mode;
-            opts.Storage.MaxSnapshotsInMemory = options.Storage.MaxSnapshotsInMemory;
-            opts.Storage.FilePath = options.Storage.FilePath;
-            opts.Storage.AutoFlushIntervalMs = options.Storage.AutoFlushIntervalMs;
-            opts.Filters.SlowRequestThresholdMs = options.Filters.SlowRequestThresholdMs;
-            opts.Filters.TrackDashboardRequests = options.Filters.TrackDashboardRequests;
-            opts.Filters.DashboardRoutePrefix = options.Filters.DashboardRoutePrefix;
-
-            foreach (var ns in options.Filters.IgnoredNamespaces) opts.Filters.IgnoreNamespace(ns);
-            foreach (var path in options.Filters.IgnoredPaths) opts.Filters.IgnorePath(path);
+            var opts = sp.GetRequiredService<IOptions<RuntimeLensOptions>>().Value;
+            return new SensitiveDataMasker(opts.Masking);
         });
 
-        services.TryAddSingleton<IStorageProvider>(sp =>
+        services.TryAddSingleton<AlertNotificationDispatcher>(sp =>
         {
-            var opts = sp.GetService<IOptions<RuntimeLensOptions>>()?.Value.Storage ?? options.Storage;
-            return opts.Mode == StorageMode.File
-                ? new FileStorageProvider(opts)
-                : new InMemoryStorageProvider(opts);
+            var opts = sp.GetRequiredService<IOptions<RuntimeLensOptions>>().Value;
+            var store = sp.GetRequiredService<IRuntimeLensStore>();
+            return new AlertNotificationDispatcher(opts, store);
         });
 
-        services.TryAddSingleton<IRuntimeLens, RuntimeLensEngine>();
+        services.AddSingleton<INotificationProvider>(sp => sp.GetRequiredService<AlertNotificationDispatcher>());
+
+        services.TryAddSingleton<IRuntimeAnalysisEngine>(sp =>
+        {
+            var opts = sp.GetRequiredService<IOptions<RuntimeLensOptions>>().Value;
+            var engine = new RuntimeAnalysisEngine(opts);
+
+            foreach (var rule in sp.GetServices<IDiagnosticRule>())
+                engine.RegisterRule(rule);
+            foreach (var alertRule in sp.GetServices<IAlertRule>())
+                engine.RegisterAlertRule(alertRule);
+            foreach (var provider in sp.GetServices<INotificationProvider>())
+                engine.RegisterNotificationProvider(provider);
+
+            return engine;
+        });
+
+        // Register unified IRuntimeLensStore & backward-compatible IStorageProvider without circular resolution
+        var hasCustomStorageProvider = services.Any(sd => sd.ServiceType == typeof(IStorageProvider));
+        if (hasCustomStorageProvider)
+        {
+            services.TryAddSingleton<IRuntimeLensStore>(sp =>
+            {
+                var custom = sp.GetRequiredService<IStorageProvider>();
+                if (custom is IRuntimeLensStore fullStore) return fullStore;
+                var opts = sp.GetRequiredService<IOptions<RuntimeLensOptions>>().Value;
+                return new StorageProviderAdapter(custom, opts.Storage, opts.Retention);
+            });
+        }
+        else
+        {
+            services.TryAddSingleton<IRuntimeLensStore>(sp =>
+            {
+                var opts = sp.GetRequiredService<IOptions<RuntimeLensOptions>>().Value;
+                return opts.Storage.Mode == StorageMode.File || opts.Storage.Provider == RuntimeLensStorageProvider.JsonLines
+                    ? new JsonLinesStorageProvider(opts.Storage, opts.Retention)
+                    : new InMemoryStorageProvider(opts.Storage, opts.Retention);
+            });
+
+            services.TryAddSingleton<IStorageProvider>(sp => sp.GetRequiredService<IRuntimeLensStore>());
+        }
+
+        services.TryAddSingleton<RuntimeMetricsCollector>(sp =>
+        {
+            var opts = sp.GetRequiredService<IOptions<RuntimeLensOptions>>().Value;
+            return new RuntimeMetricsCollector(opts);
+        });
+
+        services.TryAddSingleton<RuntimeLensEngine>(sp =>
+        {
+            var opts = sp.GetRequiredService<IOptions<RuntimeLensOptions>>();
+            var store = sp.GetRequiredService<IRuntimeLensStore>();
+            var analysis = sp.GetRequiredService<IRuntimeAnalysisEngine>();
+            var masker = sp.GetRequiredService<IDataMasker>();
+            var samplingStrategy = sp.GetService<ISamplingStrategy>();
+            var filters = sp.GetServices<IRuntimeLensFilter>();
+            var plugins = sp.GetServices<IPlugin>();
+
+            return new RuntimeLensEngine(
+                opts,
+                storageProvider: store,
+                analysisEngine: analysis,
+                metricsRegistry: null,
+                dataMasker: masker,
+                samplingStrategy: samplingStrategy,
+                filters: filters,
+                plugins: plugins);
+        });
+
+        services.TryAddSingleton<IRuntimeLens>(sp => sp.GetRequiredService<RuntimeLensEngine>());
+        services.TryAddSingleton<IMetricsRegistry>(sp => sp.GetRequiredService<IRuntimeLens>().Metrics);
+
+        services.TryAddSingleton<DiagnosticSourceListener>(sp =>
+        {
+            var engine = sp.GetRequiredService<IRuntimeLens>();
+            var opts = sp.GetRequiredService<IOptions<RuntimeLensOptions>>();
+            return new DiagnosticSourceListener(engine, opts);
+        });
+
         services.AddHostedService<RuntimeLensBackgroundService>();
 
         // Register Action Filter for [ProfileMethod] attribute support
         services.Configure<MvcOptions>(mvcOpts =>
         {
-            mvcOpts.Filters.Add<ProfileMethodActionFilter>();
+            if (!mvcOpts.Filters.Any(f => f is TypeFilterAttribute tfa && tfa.ImplementationType == typeof(ProfileMethodActionFilter)))
+            {
+                mvcOpts.Filters.Add<ProfileMethodActionFilter>();
+            }
         });
 
-        // Register ILogger integration provider
+        // Register structured ILoggerProvider integration
         services.AddSingleton<ILoggerProvider, RuntimeLensLoggerProvider>(sp =>
         {
             var engine = sp.GetRequiredService<IRuntimeLens>();
@@ -75,18 +155,11 @@ public static class RuntimeLensServiceCollectionExtensions
     }
 
     /// <summary>
-    /// Enables RuntimeLens HTTP middleware in the application processing pipeline.
+    /// Enables RuntimeLens HTTP APM middleware in the ASP.NET Core request pipeline.
     /// </summary>
     public static IApplicationBuilder UseRuntimeLens(this IApplicationBuilder app)
     {
         if (app is null) throw new ArgumentNullException(nameof(app));
-
-        // Start diagnostic source listener
-        var engine = app.ApplicationServices.GetRequiredService<IRuntimeLens>();
-        var options = app.ApplicationServices.GetService<IOptions<RuntimeLensOptions>>();
-        var listener = new DiagnosticSourceListener(engine, options);
-        listener.Subscribe();
-
         return app.UseMiddleware<RuntimeLensMiddleware>();
     }
 }

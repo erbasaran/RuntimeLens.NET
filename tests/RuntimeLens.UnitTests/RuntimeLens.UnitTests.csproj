@@ -7,6 +7,7 @@
 
   <ItemGroup>
     <PackageReference Include="AwesomeAssertions" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Sqlite" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" />
     <PackageReference Include="xunit.runner.visualstudio">
       <PrivateAssets>all</PrivateAssets>
@@ -18,6 +19,10 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\RuntimeLens.Abstractions\RuntimeLens.Abstractions.csproj" />
     <ProjectReference Include="..\..\src\RuntimeLens\RuntimeLens.csproj" />
+    <ProjectReference Include="..\..\src\RuntimeLens.Storage.SQLite\RuntimeLens.Storage.SQLite.csproj" />
+    <ProjectReference Include="..\..\src\RuntimeLens.Integrations.EntityFrameworkCore\RuntimeLens.Integrations.EntityFrameworkCore.csproj" />
+    <ProjectReference Include="..\..\src\RuntimeLens.Integrations.Redis\RuntimeLens.Integrations.Redis.csproj" />
+    <ProjectReference Include="..\..\src\RuntimeLens.OpenTelemetry\RuntimeLens.OpenTelemetry.csproj" />
   </ItemGroup>
 
 </Project>

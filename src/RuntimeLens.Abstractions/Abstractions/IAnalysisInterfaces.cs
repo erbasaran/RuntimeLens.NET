@@ -28,7 +28,14 @@ public interface IRuntimeAnalysisEngine
 {
     void RegisterRule(IDiagnosticRule rule);
     void RegisterAlertRule(IAlertRule rule);
+    void RegisterRuleDefinition(AlertRuleDefinition definition);
+    void RegisterNotificationProvider(INotificationProvider provider);
+    IReadOnlyList<AlertRuleDefinition> GetRuleDefinitions();
     IReadOnlyList<DiagnosticAlert> Analyze(TraceSnapshot snapshot);
+    IReadOnlyList<DiagnosticAlert> AnalyzeLog(LogRecord logRecord);
+    IReadOnlyList<DiagnosticAlert> EvaluatePeriodicMetrics(RuntimeMetricsSnapshot? runtimeSnapshot, IReadOnlyList<TraceSnapshot> recentTraces, IReadOnlyList<MetricPoint> recentMetrics);
     IReadOnlyList<DiagnosticAlert> GetActiveAlerts();
+    IReadOnlyList<DiagnosticAlert> GetAlertHistory(AlertQueryOptions? options = null);
+    bool AcknowledgeAlert(string alertId, string? acknowledgedBy = null);
     void ClearAlerts();
 }

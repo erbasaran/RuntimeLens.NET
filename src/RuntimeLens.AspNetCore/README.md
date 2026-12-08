@@ -1,136 +1,83 @@
 # RuntimeLens.AspNetCore
 
-[![NuGet Version](https://img.shields.io/nuget/v/RuntimeLens.AspNetCore.svg)](https://www.nuget.org/packages/RuntimeLens.AspNetCore)
-[![License](https://img.shields.io/badge/License-MIT-blue.svg)](../../LICENSE)
+**Zero-config ASP.NET Core instrumentation, `ILogger` correlation, `DiagnosticSource` tracking, and optional multi-service telemetry ingestion for [RuntimeLens](https://github.com/erbasaran/RuntimeLens.NET).**
 
-ASP.NET Core integration for **RuntimeLens** providing request telemetry middleware, DI extensions, `[ProfileMethod]` action filter, and automated `DiagnosticSource` listeners.
+Install this package in ASP.NET Core Minimal API, MVC, or Web API projects to automatically profile every HTTP request, capture correlated structured logs, monitor outbound `HttpClient` / ADO.NET calls, and track live runtime metrics — with optional central ingestion via `MapRuntimeLensIngestion`.
 
----
+## Installation
 
-## Target Frameworks
-
-- `.NET 8.0` | `.NET 9.0` | `.NET 10.0`
-
----
-
-## Extension Methods & Attribute Reference
-
-### 1. DI Service & Middleware Registration
-
-| Method | Target | Description |
-|---|---|---|
-| `AddRuntimeLens(options => ...)` | `IServiceCollection` | Registers `IRuntimeLens`, storage providers, and diagnostic listeners in DI. |
-| `UseRuntimeLens()` | `IApplicationBuilder` | Enables HTTP request telemetry middleware (place after `UseRouting()`). |
-
-### 2. `[ProfileMethod]` Action Filter Attribute
-
-```csharp
-[AttributeUsage(AttributeTargets.Method | AttributeTargets.Class, Inherited = true, AllowMultiple = false)]
-public sealed class ProfileMethodAttribute : Attribute
-{
-    public string? OperationName { get; } // Custom operation name (null = method name)
-    public string Category { get; }       // Classification category tag (default: "Method")
-
-    public ProfileMethodAttribute(string? operationName = null, string category = "Method");
-}
+```bash
+dotnet add package RuntimeLens.AspNetCore
+dotnet add package RuntimeLens.Dashboard      # optional: embedded zero-CDN dashboard UI
+dotnet add package RuntimeLens.Storage.SQLite # optional: daily-partitioned WAL SQLite persistence
 ```
 
----
+**Supported Target Frameworks:** `net8.0`, `net9.0`, `net10.0`
 
-## Automated Telemetry Listeners
-
-- **HTTP Request Middleware**: Captures HTTP Method, Route Path, Status Code, Latency, Memory allocated, Client IP, and Query parameters.
-- **EF Core & SQL Listener**: Intercepts `DiagnosticSource` events from `Microsoft.EntityFrameworkCore` and `System.Data.SqlClient` / `Microsoft.Data.SqlClient` to record SQL statements and latency.
-- **Outgoing HttpClient Listener**: Intercepts `System.Net.Http` outgoing calls and appends child sub-spans.
-- **Built-in Noise Filter**: Excludes Chrome DevTools, Hot Reload (`/signalr`), BrowserLink, `/favicon.ico`, and `.map` source map requests automatically.
-
----
-
-## Code Examples
-
-### 1. ASP.NET Core Setup (`Program.cs`)
+## Quick Start
 
 ```csharp
 using RuntimeLens.AspNetCore.Extensions;
-using RuntimeLens.Options;
+using RuntimeLens.Dashboard.Extensions;
 
 var builder = WebApplication.CreateBuilder(args);
 
-builder.Services.AddControllers();
-
-// Register RuntimeLens telemetry services in DI container
 builder.Services.AddRuntimeLens(options =>
 {
-    // Enable automated diagnostic listeners
-    options.EnableSqlTracking = true;       // Intercept EF Core & SQL database queries
-    options.EnableHttpTracking = true;      // Intercept incoming/outgoing HTTP calls
-    options.EnableMemoryTracking = true;    // Track memory allocations per request
-    options.EnableGcTracking = true;        // Track GC collections per request
-
-    // Configure storage backend (File-based persistence)
-    options.Storage.Mode = StorageMode.File;
-    options.Storage.FilePath = "runtimelens-web-traces.json";
-    options.Storage.MaxSnapshotsInMemory = 5000;
-
-    // Configure filtering & thresholds
-    options.Filters.SlowRequestThresholdMs = 400.0; // Slow threshold: 400ms
-    options.Filters.TrackDashboardRequests = false; // Ignore self-profiling dashboard routes
-    options.Filters.IgnorePath("/healthz");         // Ignore healthcheck endpoint
+    options.ServiceName = "OrdersApi";
+    options.Environment = builder.Environment.EnvironmentName;
+    options.Sampling.Rate = 1.0;
+    options.Retention.KeepForDays(30).MaxDiskSizeGb(2);
+    options.Filters.IgnorePath("/health");
 });
+
+builder.Services.AddRuntimeLensDashboard();
 
 var app = builder.Build();
 
-app.UseRouting();
-
-// Enable RuntimeLens telemetry middleware (place AFTER UseRouting)
 app.UseRuntimeLens();
+app.UseRuntimeLensDashboard();
 
-app.MapControllers();
+app.MapGet("/orders", (ILogger<Program> logger) =>
+{
+    logger.LogInformation("Listing active orders"); // Automatically correlated to the active TraceId
+    return Results.Ok();
+});
 
 app.Run();
 ```
 
----
+## What `AddRuntimeLens()` + `UseRuntimeLens()` Automatically Capture
 
-### 2. Controller Action Profiling (`[ProfileMethod]`)
+- **HTTP Request Middleware (`RuntimeLensMiddleware`)**: Route templates, HTTP methods, status codes, durations, per-request memory/GC deltas, masked headers/query strings, and unhandled exceptions.
+- **Structured Logging (`RuntimeLensLoggerProvider`)**: Captures `ILogger` logs across all services and correlates them automatically to the active W3C `TraceId` and `SpanId`.
+- **Dependency Collectors (`DiagnosticSourceListener`)**: Automatically tracks outbound `HttpClient` requests (method, host, status, timeouts) and ADO.NET SQL commands (with automatic deduplication when `RuntimeLens.Integrations.EntityFrameworkCore` is installed).
+- **Method Profiling (`[ProfileMethod]`)**: Built-in MVC action filter for targeted controller action profiling.
+- **Background Runtime & Alert Engine (`RuntimeLensBackgroundService`)**: Periodically collects CPU, managed heap, working set, GC Gen0/1/2, and ThreadPool queue metrics, evaluates alert rules, dispatches notifications, and runs retention sweeps.
+
+## Optional Multi-Service Central Ingestion (`MapRuntimeLensIngestion`)
+
+Turn any ASP.NET Core app into a lightweight centralized log & trace collector for 2–20 internal .NET services without deploying Elasticsearch, Seq, or Loki:
 
 ```csharp
-using Microsoft.AspNetCore.Mvc;
-using RuntimeLens.Abstractions;
-using RuntimeLens.AspNetCore.Filters;
+using RuntimeLens.AspNetCore.Ingestion;
 
-[ApiController]
-[Route("api/[controller]")]
-public class ProductsController : ControllerBase
+app.MapRuntimeLensIngestion(ingest =>
 {
-    private readonly IRuntimeLens _lens;
-
-    public ProductsController(IRuntimeLens lens)
-    {
-        _lens = lens; // Inject telemetry engine
-    }
-
-    [HttpGet("{id}")]
-    [ProfileMethod("GetProductById", Category = "Catalog")] // Automated action method profiling
-    public async Task<IActionResult> GetProduct(int id)
-    {
-        // Attach custom diagnostic tags to current active action scope
-        _lens.AddTag("product.id", id.ToString());
-
-        // Create explicit child sub-span scope for specific internal operations
-        using (var cacheSpan = _lens.StartScope("CheckCache", category: "Cache"))
-        {
-            cacheSpan.AddTag("cache.key", $"product:{id}");
-            await Task.Delay(10); // Simulate cache lookup
-        } // Sub-span closed and attached to action trace tree
-
-        return Ok(new { Id = id, Name = "Sample Product" });
-    } // Action method completed and recorded automatically by ProfileMethodActionFilter
-}
+    ingest.RoutePath = "/runtimelens/ingest";         // default
+    ingest.ApiKeyHeaderName = "X-RuntimeLens-ApiKey"; // default
+    ingest.ApiKey = builder.Configuration["RuntimeLens:IngestApiKey"];
+    ingest.MaxPayloadBytes = 4L * 1024 * 1024;        // 4 MB per batch
+    // Optional ASP.NET Core authorization policy:
+    // ingest.AuthorizationPolicy = "TelemetryIngestors";
+});
 ```
 
----
+- Authenticates remote services via constant-time SHA-256 API key validation (`401 Unauthorized` on mismatch) and bypasses dashboard interactive login automatically.
+- Enforces payload size caps (`413 Payload Too Large`), stamps batch `ServiceName` / `Environment` / `InstanceId`, masks sensitive values, queues asynchronously, and responds with `202 Accepted`.
 
-## Learn More
+## Documentation & Source
 
-👉 [RuntimeLens GitHub Repository](https://github.com/erbasaran/RuntimeLens.NET)
+- [GitHub Repository](https://github.com/erbasaran/RuntimeLens.NET)
+- [Configuration Reference](https://github.com/erbasaran/RuntimeLens.NET/blob/main/docs/CONFIGURATION.md)
+- [Central Collector & Docker Guide](https://github.com/erbasaran/RuntimeLens.NET/blob/main/docs/CENTRAL_COLLECTOR.md)

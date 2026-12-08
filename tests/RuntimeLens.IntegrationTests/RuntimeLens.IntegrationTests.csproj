@@ -20,6 +20,7 @@
     <ProjectReference Include="..\..\samples\AspNetCoreSample\AspNetCoreSample.csproj" />
     <ProjectReference Include="..\..\src\RuntimeLens.AspNetCore\RuntimeLens.AspNetCore.csproj" />
     <ProjectReference Include="..\..\src\RuntimeLens.Dashboard\RuntimeLens.Dashboard.csproj" />
+    <ProjectReference Include="..\..\src\RuntimeLens.Storage.SQLite\RuntimeLens.Storage.SQLite.csproj" />
   </ItemGroup>
 
 </Project>

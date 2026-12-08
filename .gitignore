@@ -17,3 +17,6 @@ out/
 TestResults/
 coverage/
 artifacts/
+node_modules/
+BenchmarkDotNet.Artifacts/
+.env

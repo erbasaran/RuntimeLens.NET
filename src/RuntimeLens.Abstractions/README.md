@@ -1,179 +1,96 @@
 # RuntimeLens.Abstractions
 
-[![NuGet Version](https://img.shields.io/nuget/v/RuntimeLens.Abstractions.svg)](https://www.nuget.org/packages/RuntimeLens.Abstractions)
-[![License](https://img.shields.io/badge/License-MIT-blue.svg)](../../LICENSE)
+**Zero-dependency contracts, telemetry models, alerting/notification DTOs, and extensibility interfaces for [RuntimeLens](https://github.com/erbasaran/RuntimeLens.NET).**
 
-Light-weight contracts, interfaces, and data models for **RuntimeLens** diagnostics platform. Zero external dependencies.
+Install this lightweight package in domain/application class libraries, custom storage or alert notification plugins, or remote client services that forward `TelemetryIngestBatch` payloads to a RuntimeLens Central Collector — without taking dependencies on ASP.NET Core, SQLite, or the Dashboard UI.
 
----
+## Installation
 
-## Target Frameworks
+```bash
+dotnet add package RuntimeLens.Abstractions
+```
 
-- `.NET Standard 2.0` | `.NET 8.0` | `.NET 9.0` | `.NET 10.0`
+**Supported Target Frameworks:** `netstandard2.0`, `net8.0`, `net9.0`, `net10.0` · **Zero Third-Party Dependencies**
 
----
+## What's Included
 
-## Core Interfaces
+- **Core instrumentation interfaces**: `IRuntimeLens`, `ISpanScope`, `IMetricsRegistry`, `IDataMasker`
+- **Storage & persistence contracts**: `IRuntimeLensStore`, `IStorageProvider`, `ITelemetryRollupStore`, `IRuntimeLensUserStore`, `INotificationConfigStore`, `IExportProvider`
+- **Alerting, filtering & plugin contracts**: `IDiagnosticRule`, `IAlertRule`, `INotificationProvider`, `ISamplingStrategy`, `IRuntimeLensFilter`, `IPlugin`
+- **Telemetry & security models**:
+  - `TraceSnapshot`, `CallTreeNode`, `LogRecord`, `MetricPoint`, `RuntimeMetricsSnapshot`, `DiagnosticAlert`, `TelemetryIngestBatch`, `RetentionPolicy`, `HourlyTelemetryRollup`
+  - `AlertNotificationSettings`, `AlertNotificationChannel` (`Email`, `Webhook`, `Telegram`, per-channel `CooldownMinutes` & `ServiceFilter`), `NotificationDeliveryRecord`
+  - `DashboardUser` (roles + `AllServicesAccess` / `AllowedServices`), `DashboardAuditEntry`, `DashboardDefinition`
 
-| Interface | Key Members | Description |
-|---|---|---|
-| `IRuntimeLens` | `StartScope`, `TrackException`, `AddTag`, `RecordMetric`, `RecordLog`, `CaptureSnapshot` | Primary entry point for manual trace recording and telemetry management. |
-| `ISpanScope` | `TraceId`, `SpanId`, `AddTag`, `RecordMetric`, `TrackException`, `Dispose`, `DisposeAsync` | Active span scope (`IDisposable`, `IAsyncDisposable`) tracking execution duration and allocations. |
-| `IStorageProvider` | `StoreAsync`, `GetTracesAsync`, `QueryTracesAsync`, `GetTraceByIdAsync`, `SearchTracesAsync`, `ClearAsync` | Persistence abstraction for trace snapshot queries and storage backends. |
-| `IPlugin` | `Name`, `InitializeAsync`, `OnTraceCapturedAsync` | Extensibility hook invoked asynchronously when a trace snapshot is captured. |
-| `IDiagnosticRule` | `RuleId`, `Name`, `Evaluate(snapshot, out reason)` | Diagnostic evaluation rule contract. |
-| `IAlertRule` | `RuleId`, `Evaluate(snapshot, out alert)` | Diagnostic alert rule contract. |
-
----
-
-## Data Models
-
-### `TraceSnapshot`
-
-| Property | Type | Description |
-|---|---|---|
-| `TraceId` / `SpanId` / `ParentSpanId` | `string` | Correlation IDs defining the execution tree structure. |
-| `OperationName` / `Category` | `string` | Operation identifier (e.g. `GET /api/orders`) and classification tag. |
-| `StartTimestampUtc` / `DurationMs` | `DateTime` / `double` | Execution start time (UTC) and total duration in milliseconds. |
-| `MemoryAllocatedBytes` | `long` | Managed memory bytes allocated during span lifecycle. |
-| `Gen0Collections` / `Gen1Collections` / `Gen2Collections` | `int` | Garbage collection frequency counts during span lifecycle. |
-| `ThreadId` / `ThreadName` | `int` / `string` | Execution thread info. |
-| `Exception` | `DiagnosticExceptionInfo?` | Exception message, type, and stack trace (if thrown). |
-| `SqlDetails` / `HttpDetails` / `RedisDetails` | `*DiagnosticInfo?` | Target-specific diagnostic payloads for database, web, or cache calls. |
-| `CallTree` | `CallTreeNode` | Root node of nested child execution spans forming the flame graph. |
-| `Tags` / `Metrics` / `Logs` | `List<*>` | Key-value tags, numerical metrics, and string logs recorded in span. |
-
----
-
-## Code Examples
-
-### 1. Manual Span Profiling
+## Example 1: Manual Instrumentation in a Domain Library
 
 ```csharp
 using RuntimeLens.Abstractions;
 
-public class OrderService
+public sealed class OrderProcessor(IRuntimeLens runtimeLens)
 {
-    private readonly IRuntimeLens _lens;
-
-    public OrderService(IRuntimeLens lens)
+    public async Task ProcessOrderAsync(string orderId)
     {
-        _lens = lens; // Inject telemetry engine
+        using var scope = runtimeLens.StartScope("ProcessOrder", category: "Business");
+        scope.AddTag("order.id", orderId);
+
+        runtimeLens.Metrics.Counter("orders.processed", "count").Increment();
+        await Task.Delay(25);
     }
-
-    public async Task ProcessOrderAsync(string orderId, decimal amount)
-    {
-        // Start root trace scope (automatically tracks duration & memory allocations)
-        using var rootSpan = _lens.StartScope("ProcessOrder", category: "Orders");
-        
-        // Attach diagnostic tags and metrics to the root scope
-        rootSpan.AddTag("order.id", orderId);
-        rootSpan.RecordMetric("order.amount", (double)amount, unit: "TRY");
-
-        try
-        {
-            // Start nested child span scope
-            using (var dbSpan = _lens.StartScope("SaveToDatabase", category: "Database"))
-            {
-                dbSpan.AddTag("db.statement", "INSERT INTO Orders ...");
-                await Task.Delay(30); // Simulate database operation
-            } // Child span disposed & recorded
-        }
-        catch (Exception ex)
-        {
-            // Track exception details on root span
-            rootSpan.TrackException(ex);
-            throw;
-        }
-    } // Root span disposed, completed & flushed
 }
 ```
 
----
+## Example 2: Forwarding Telemetry Batches to a Central Collector
 
-### 2. Custom Extensibility Plugin (`IPlugin`)
+```csharp
+using System.Net.Http.Json;
+using RuntimeLens.Abstractions.Models;
+
+var batch = new TelemetryIngestBatch
+{
+    ServiceName = "InventoryWorker",
+    Environment = "Production",
+    InstanceId = Environment.MachineName,
+    Logs =
+    {
+        new LogRecord
+        {
+            Severity = LogSeverity.Information,
+            Category = "InventorySync",
+            Message = "Synchronized 142 SKUs"
+        }
+    }
+};
+
+using var request = new HttpRequestMessage(HttpMethod.Post, "https://ops-host/runtimelens/ingest")
+{
+    Content = JsonContent.Create(batch)
+};
+request.Headers.Add("X-RuntimeLens-ApiKey", apiKey);
+await httpClient.SendAsync(request);
+```
+
+## Example 3: Custom Alert Notification Provider
 
 ```csharp
 using RuntimeLens.Abstractions;
 using RuntimeLens.Abstractions.Models;
 
-public class HighLatencyAlertPlugin : IPlugin
+public sealed class PagerDutyNotificationProvider : INotificationProvider
 {
-    // Unique identifier for the plugin
-    public string Name => "HighLatencyAlertPlugin";
+    public string Name => "PagerDuty";
 
-    // Called once when the plugin is registered with the engine
-    public ValueTask InitializeAsync(IRuntimeLens runtimeLens, CancellationToken cancellationToken = default)
+    public ValueTask NotifyAsync(DiagnosticAlert alert, CancellationToken ct = default)
     {
-        // Perform initialization if needed
-        return ValueTask.CompletedTask;
-    }
-
-    // Executed asynchronously whenever a trace snapshot is captured
-    public ValueTask OnTraceCapturedAsync(TraceSnapshot snapshot, CancellationToken cancellationToken = default)
-    {
-        // Check if operation execution exceeded 1000ms threshold
-        if (snapshot.DurationMs > 1000.0)
-        {
-            // Trigger external notification or logging
-            Console.WriteLine($"[ALERT] Slow Operation: {snapshot.OperationName} ({snapshot.DurationMs:F2}ms)");
-        }
-
+        if (alert.Severity < AlertSeverity.Critical) return ValueTask.CompletedTask;
+        // Forward critical alerts to your incident workflow
         return ValueTask.CompletedTask;
     }
 }
 ```
 
----
+## Documentation & Source
 
-### 3. Custom Diagnostic Rule (`IDiagnosticRule` & `IAlertRule`)
-
-```csharp
-using RuntimeLens.Abstractions;
-using RuntimeLens.Abstractions.Models;
-
-public class MemorySpikeRule : IDiagnosticRule, IAlertRule
-{
-    public string RuleId => "RL101_MEMORY_SPIKE";
-    public string Name => "Memory Spike Rule";
-
-    // Evaluates trace snapshot for diagnostic warnings
-    public bool Evaluate(TraceSnapshot snapshot, out string reason)
-    {
-        const long thresholdBytes = 10 * 1024 * 1024; // 10 MB threshold
-        if (snapshot.MemoryAllocatedBytes > thresholdBytes)
-        {
-            reason = $"[{snapshot.OperationName}] Memory allocation ({snapshot.MemoryAllocatedBytes / 1024 / 1024} MB) exceeded 10 MB threshold.";
-            return true;
-        }
-
-        reason = string.Empty;
-        return false;
-    }
-
-    // Evaluates trace snapshot and constructs alert object
-    public bool Evaluate(TraceSnapshot snapshot, out DiagnosticAlert? alert)
-    {
-        if (Evaluate(snapshot, out string reason))
-        {
-            alert = new DiagnosticAlert
-            {
-                RuleName = Name,
-                Message = reason,
-                Severity = AlertSeverity.Warning, // Severity levels: Info, Warning, Critical
-                TraceId = snapshot.TraceId
-            };
-            return true;
-        }
-
-        alert = null;
-        return false;
-    }
-}
-```
-
----
-
-## Learn More
-
-👉 [RuntimeLens GitHub Repository](https://github.com/erbasaran/RuntimeLens.NET)
+- [GitHub Repository](https://github.com/erbasaran/RuntimeLens.NET)
+- [Configuration Reference](https://github.com/erbasaran/RuntimeLens.NET/blob/main/docs/CONFIGURATION.md)
+- [Central Collector & Docker Guide](https://github.com/erbasaran/RuntimeLens.NET/blob/main/docs/CENTRAL_COLLECTOR.md)

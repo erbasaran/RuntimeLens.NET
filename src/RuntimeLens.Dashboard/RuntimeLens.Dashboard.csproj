@@ -4,8 +4,9 @@
     <TargetFrameworks>net8.0;net9.0;net10.0</TargetFrameworks>
     <RootNamespace>RuntimeLens.Dashboard</RootNamespace>
     <AssemblyName>RuntimeLens.Dashboard</AssemblyName>
-    <Description>Embedded web dashboard UI, visual trace explorer, flame graph visualizer, real-time performance metrics, localization (TR/EN), and Basic Auth for RuntimeLens.</Description>
+    <Description>Zero-CDN embedded React + Apache ECharts observability dashboard UI and REST/SSE API for ASP.NET Core featuring Trace Waterfall/Flame Graph/Compare, Log Explorer, Custom &amp; Public Dashboards, Multi-Channel Alerting, Interactive Login + ALTCHA, Service-Scoped Users, Profile, Audit Log, and 5 languages (EN/TR/DE/FR/AR RTL).</Description>
     <PackageTags>diagnostics;observability;profiling;performance;apm;aspnetcore;telemetry;metrics;dashboard;ui;flamegraph;runtimelens;web-ui</PackageTags>
+    <DefaultItemExcludes>$(DefaultItemExcludes);ClientApp\**</DefaultItemExcludes>
   </PropertyGroup>
 
   <ItemGroup>
@@ -18,6 +19,7 @@
 
   <ItemGroup>
     <EmbeddedResource Include="Assets\**" />
+    <EmbeddedResource Include="..\..\icon.png" LogicalName="RuntimeLens.Dashboard.Assets.icon.png" />
   </ItemGroup>
 
 </Project>

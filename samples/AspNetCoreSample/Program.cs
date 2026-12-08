@@ -8,7 +8,12 @@ builder.Services.AddControllers();
 // Register RuntimeLens Core & AspNetCore Integration
 builder.Services.AddRuntimeLens(options =>
 {
+    options.ServiceName = "AspNetCoreSample";
+    options.Environment = builder.Environment.EnvironmentName;
     options.EnableDashboard = true;
+    options.EnableLogging = true;
+    options.EnableTracing = true;
+    options.EnableMetrics = true;
     options.EnableSqlTracking = true;
     options.EnableHttpTracking = true;
     options.EnableMemoryTracking = true;

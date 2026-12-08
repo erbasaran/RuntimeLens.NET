@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>netstandard2.0;net8.0;net9.0;net10.0</TargetFrameworks>
+    <RootNamespace>RuntimeLens.Storage.SQLite</RootNamespace>
+    <AssemblyName>RuntimeLens.Storage.SQLite</AssemblyName>
+    <Description>High-volume embedded SQLite storage provider for RuntimeLens featuring daily time-partitioned WAL shards, transparent GZip payload compression, pre-aggregated hourly rollups, O(1) retention &amp; disk-budget enforcement, and persistent user/audit/notification tables.</Description>
+    <PackageTags>diagnostics;observability;apm;sqlite;storage;telemetry;tracing;logging;metrics;runtimelens</PackageTags>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\RuntimeLens\RuntimeLens.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Data.Sqlite.Core" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" />
+    <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(TargetFramework)' == 'netstandard2.0'">
+    <PackageReference Include="Microsoft.Bcl.AsyncInterfaces" />
+    <PackageReference Include="System.Threading.Tasks.Extensions" />
+  </ItemGroup>
+
+</Project>

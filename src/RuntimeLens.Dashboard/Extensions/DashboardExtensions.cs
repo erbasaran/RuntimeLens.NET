@@ -1,49 +1,87 @@
 using Microsoft.AspNetCore.Builder;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Options;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using RuntimeLens.Dashboard.Authentication;
 using RuntimeLens.Dashboard.Middleware;
 using RuntimeLens.Dashboard.Options;
+using RuntimeLens.Dashboard.Security;
+using RuntimeLens.Dashboard.Services;
+using RuntimeLens.Options;
 
 namespace RuntimeLens.Dashboard.Extensions;
 
 public static class DashboardExtensions
 {
     /// <summary>
-    /// Adds RuntimeLens Dashboard services and options to DI.
+    /// Adds RuntimeLens Dashboard services, options, widget query engine, and security controls to DI.
+    /// Automatically synchronizes FilterOptions.DashboardRoutePrefix with DashboardOptions.RoutePrefix.
     /// </summary>
     public static IServiceCollection AddRuntimeLensDashboard(this IServiceCollection services, Action<DashboardOptions>? configureOptions = null)
     {
         if (services is null) throw new ArgumentNullException(nameof(services));
 
-        var options = new DashboardOptions();
-        configureOptions?.Invoke(options);
+        var captured = new DashboardOptions();
+        configureOptions?.Invoke(captured);
 
         services.Configure<DashboardOptions>(opts =>
         {
-            opts.RoutePrefix = options.RoutePrefix;
-            opts.DefaultLanguage = options.DefaultLanguage;
-            opts.DefaultTheme = options.DefaultTheme;
-            opts.UseUtcTimestamp = options.UseUtcTimestamp;
-            opts.Authentication.Enabled = options.Authentication.Enabled;
-            opts.Authentication.Username = options.Authentication.Username;
-            opts.Authentication.Password = options.Authentication.Password;
+            opts.RoutePrefix = captured.RoutePrefix;
+            opts.DefaultLanguage = captured.DefaultLanguage;
+            opts.DefaultTheme = captured.DefaultTheme;
+            opts.DefaultTimeRange = captured.DefaultTimeRange;
+            opts.UseUtcTimestamp = captured.UseUtcTimestamp;
+
+            opts.Authentication.Enabled = captured.Authentication.Enabled;
+            opts.Authentication.Username = captured.Authentication.Username;
+            opts.Authentication.Password = captured.Authentication.Password;
+            opts.Authentication.SessionTimeoutHours = captured.Authentication.SessionTimeoutHours;
+            opts.Authentication.SessionSigningKey = captured.Authentication.SessionSigningKey;
+            opts.Authentication.RequireAltcha = captured.Authentication.RequireAltcha;
+            opts.Authentication.AltchaMaxNumber = captured.Authentication.AltchaMaxNumber;
+            opts.Authentication.LoginRateLimitPerMinute = captured.Authentication.LoginRateLimitPerMinute;
+            opts.Authentication.AltchaRateLimitPerMinute = captured.Authentication.AltchaRateLimitPerMinute;
+
+            opts.Access.AllowAnonymousInDevelopment = captured.Access.AllowAnonymousInDevelopment;
+            opts.Access.AllowAnonymousInProduction = captured.Access.AllowAnonymousInProduction;
+            opts.Access.AuthorizationPolicy = captured.Access.AuthorizationPolicy;
+            opts.Access.RequireCsrfHeader = captured.Access.RequireCsrfHeader;
+            opts.Access.RateLimitRequestsPerMinute = captured.Access.RateLimitRequestsPerMinute;
+
+            foreach (var r in captured.Access.ViewerRoles) opts.Access.ViewerRoles.Add(r);
+            foreach (var r in captured.Access.OperatorRoles) opts.Access.OperatorRoles.Add(r);
+            foreach (var r in captured.Access.AdminRoles) opts.Access.AdminRoles.Add(r);
+
+            opts.PublicDashboards.Enabled = captured.PublicDashboards.Enabled;
+            opts.PublicDashboards.RateLimitRequestsPerMinute = captured.PublicDashboards.RateLimitRequestsPerMinute;
+            opts.PublicDashboards.CacheDurationSeconds = captured.PublicDashboards.CacheDurationSeconds;
+            opts.PublicDashboards.MaxAllowedTimeRange = captured.PublicDashboards.MaxAllowedTimeRange;
+            opts.PublicDashboards.AllowIframeEmbedding = captured.PublicDashboards.AllowIframeEmbedding;
         });
+
+        // Automatically sync dashboard prefix into RuntimeLens filter options to prevent self-profiling
+        services.Configure<RuntimeLensOptions>(opts =>
+        {
+            if (!string.IsNullOrWhiteSpace(captured.RoutePrefix))
+            {
+                opts.Filters.DashboardRoutePrefix = captured.RoutePrefix;
+            }
+        });
+
+        services.TryAddSingleton<WidgetQueryEngine>();
+        services.TryAddSingleton(_ => new DashboardRateLimiter(captured.Access.RateLimitRequestsPerMinute));
+        services.TryAddSingleton<DashboardAuthService>();
 
         return services;
     }
 
     /// <summary>
-    /// Maps and enables RuntimeLens Dashboard middleware on the configured route prefix.
+    /// Maps and enables RuntimeLens Dashboard access control and UI/API middleware on the configured route prefix.
     /// </summary>
     public static IApplicationBuilder UseRuntimeLensDashboard(this IApplicationBuilder app)
     {
         if (app is null) throw new ArgumentNullException(nameof(app));
 
-        // Register basic authentication middleware if enabled
         app.UseMiddleware<DashboardBasicAuthMiddleware>();
-
-        // Register dashboard UI & API middleware
         app.UseMiddleware<RuntimeLensDashboardMiddleware>();
 
         return app;

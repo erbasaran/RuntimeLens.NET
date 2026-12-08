@@ -3,10 +3,11 @@
     "AspNetCoreSample": {
       "commandName": "Project",
       "launchBrowser": true,
+      "launchUrl": "runtimelens",
       "environmentVariables": {
         "ASPNETCORE_ENVIRONMENT": "Development"
       },
-      "applicationUrl": "https://localhost:50415;http://localhost:50416"
+      "applicationUrl": "https://localhost:7145;http://localhost:5145"
     }
   }
 }

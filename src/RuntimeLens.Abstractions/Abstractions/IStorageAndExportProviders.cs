@@ -24,6 +24,13 @@ public sealed class TraceQueryOptions
     public bool OnlySlow { get; set; } = false;
     public bool OnlyErrors { get; set; } = false;
     public double SlowThresholdMs { get; set; } = 500.0;
+    public DateTime? FromUtc { get; set; }
+    public DateTime? ToUtc { get; set; }
+    public string ServiceName { get; set; } = string.Empty;
+    public string Environment { get; set; } = string.Empty;
+    public string InstanceId { get; set; } = string.Empty;
+    public string Endpoint { get; set; } = string.Empty;
+    public bool IncludeChildSpans { get; set; }
     public string SortBy { get; set; } = "Date"; // "Date", "Duration", "Memory"
     public bool SortDescending { get; set; } = true;
     public int Page { get; set; } = 1;

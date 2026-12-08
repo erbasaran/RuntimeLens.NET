@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="{{DEFAULT_LANGUAGE}}" dir="{{DEFAULT_DIR}}" data-theme="{{DEFAULT_THEME}}">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark light" />
+  <title>{{LOC_AppTitle}}</title>
+  <link rel="icon" type="image/png" href="{{ROUTE_PREFIX}}/assets/icon.png" />
+  <link rel="stylesheet" href="{{ROUTE_PREFIX}}/assets/styles.css" />
+</head>
+<body>
+  <div id="root"></div>
+  <script>
+    const useUtcTimestamp = '{{USE_UTC_TIMESTAMP}}' === 'true';
+    window.__RUNTIMELENS_CONFIG__ = {
+      routePrefix: '{{ROUTE_PREFIX}}',
+      defaultLanguage: '{{DEFAULT_LANGUAGE}}',
+      defaultDir: '{{DEFAULT_DIR}}',
+      defaultTheme: '{{DEFAULT_THEME}}',
+      defaultTimeRange: '{{DEFAULT_TIME_RANGE}}',
+      useUtcTimestamp: useUtcTimestamp,
+      basicAuthEnabled: '{{BASIC_AUTH_ENABLED}}' === 'true',
+      userManagementEnabled: '{{USER_MGMT_ENABLED}}' === 'true',
+      loginMode: '{{LOGIN_MODE}}' === 'true',
+      altchaRequired: '{{ALTCHA_REQUIRED}}' === 'true',
+      currentUser: {{CURRENT_USER_JSON}},
+      publicDashboardsEnabled: '{{PUBLIC_DASHBOARDS_ENABLED}}' === 'true',
+      publicMode: '{{PUBLIC_MODE}}' === 'true',
+      publicToken: '{{PUBLIC_TOKEN}}',
+      slowThresholdMs: Number('{{SLOW_THRESHOLD_MS}}') || 500,
+      iconUrl: '{{ROUTE_PREFIX}}/assets/icon.png',
+      supportedLanguages: {{SUPPORTED_LANGUAGES_JSON}},
+      i18n: {{I18N_JSON}}
+    };
+  </script>
+  <script defer src="{{ROUTE_PREFIX}}/assets/app.js"></script>
+</body>
+</html>

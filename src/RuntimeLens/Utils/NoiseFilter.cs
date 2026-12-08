@@ -1,7 +1,10 @@
+using System;
+
 namespace RuntimeLens.Utils;
 
 /// <summary>
-/// High-performance filter utility detecting and excluding browser DevTools, favicon, hot reload, and system noise requests.
+/// Zero-allocation filter utility detecting and excluding browser DevTools, favicon, hot reload,
+/// and system noise requests.
 /// </summary>
 public static class NoiseFilter
 {
@@ -9,41 +12,44 @@ public static class NoiseFilter
     {
         if (string.IsNullOrWhiteSpace(path)) return true;
 
-        var lower = path!.ToLowerInvariant();
+        var p = path!;
 
         // 1. Chrome / Edge DevTools & System Noise
-        if (lower.Contains(".well-known/") ||
-            lower.Contains("com.chrome.devtools") ||
-            lower.Contains("chrome-extension://") ||
-            lower.Contains("moz-extension://"))
+        if (Contains(p, ".well-known/") ||
+            Contains(p, "com.chrome.devtools") ||
+            Contains(p, "chrome-extension://") ||
+            Contains(p, "moz-extension://"))
         {
             return true;
         }
 
         // 2. Favicons & Browser Icons
-        if (lower.Contains("/favicon") ||
-            lower.EndsWith(".ico") ||
-            lower.Contains("apple-touch-icon") ||
-            lower.Contains("android-chrome"))
+        if (Contains(p, "/favicon") ||
+            p.EndsWith(".ico", StringComparison.OrdinalIgnoreCase) ||
+            Contains(p, "apple-touch-icon") ||
+            Contains(p, "android-chrome"))
         {
             return true;
         }
 
         // 3. Hot Reload & Browser Link Dev Tool Requests
-        if (lower.Contains("/getscripttag") ||
-            lower.Contains("/browserlink") ||
-            lower.Contains("/vs/browserlink") ||
-            lower.Contains("/aspnetcore-browser-refresh"))
+        if (Contains(p, "/getscripttag") ||
+            Contains(p, "/browserlink") ||
+            Contains(p, "/vs/browserlink") ||
+            Contains(p, "/aspnetcore-browser-refresh"))
         {
             return true;
         }
 
         // 4. Source Maps
-        if (lower.EndsWith(".map") || lower.EndsWith(".css.map") || lower.EndsWith(".js.map"))
+        if (p.EndsWith(".map", StringComparison.OrdinalIgnoreCase))
         {
             return true;
         }
 
         return false;
     }
+
+    private static bool Contains(string source, string value)
+        => source.IndexOf(value, StringComparison.OrdinalIgnoreCase) >= 0;
 }

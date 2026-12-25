@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.RegularExpressions;
 using RuntimeLens.Abstractions;
 using RuntimeLens.Options;
@@ -5,64 +6,94 @@ using RuntimeLens.Options;
 namespace RuntimeLens.Security;
 
 /// <summary>
-/// High-performance sensitive data masker protecting tokens, passwords, headers, cookies,
-/// connection strings, SQL literals, and optional PII patterns.
+/// Removes tokens, passwords, cookies, connection string secrets, SQL literals, and optionally personal data. Nearly all texts contain
+/// nothing sensitive, so an expression only runs when the text has the characters it needs to match.
 /// </summary>
 public sealed class SensitiveDataMasker : IDataMasker
 {
-    private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(100);
+    private static readonly TimeSpan RegexTimeout = TimeSpan.FromSeconds(1);
+
+    // Without the invariant culture, "APIKEY" does not match "apikey" on servers with Turkish settings.
+    private const RegexOptions Compiled = RegexOptions.Compiled | RegexOptions.CultureInvariant;
+
+    private const int MinJwtLength = 29;
+    private const int MinCardDigits = 13;
+    private const int MaxCachedKeys = 1024;
+
+    private static readonly string[] SensitiveKeyParts =
+    {
+        "password", "passwd", "secret", "token", "apikey", "api_key", "api-key", "authorization", "cookie", "credential", "private_key", "privatekey", "connectionstring"
+    };
+
+    /// <summary>Every name of a secret in <see cref="InlineSecretAssignRegex"/> contains one of these.</summary>
+    private static readonly string[] SecretWords = { "passw", "pwd", "secret", "key", "token" };
 
     private static readonly Regex BearerRegex = new(
         @"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9\-._~+/]+=*",
-        RegexOptions.Compiled, RegexTimeout);
+        Compiled, RegexTimeout);
 
     private static readonly Regex JwtRegex = new(
         @"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b",
-        RegexOptions.Compiled, RegexTimeout);
+        Compiled, RegexTimeout);
 
     private static readonly Regex ConnectionStringSecretRegex = new(
         @"(?i)\b(Password|Pwd|AccountKey|SharedAccessKey|Secret|ApiKey|AccessKey|User\s*Secret)\s*=\s*[^;""'\r\n]+",
-        RegexOptions.Compiled, RegexTimeout);
+        Compiled, RegexTimeout);
 
     private static readonly Regex UriCredentialsRegex = new(
         @"(?i)(https?|redis|rediss|postgres|postgresql|mysql|mongodb|amqp|amqps)://([^:/@\s]+):([^@\s]+)@",
-        RegexOptions.Compiled, RegexTimeout);
+        Compiled, RegexTimeout);
 
     private static readonly Regex InlineSecretAssignRegex = new(
         @"(?i)([""']?(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|token)[""']?\s*[:=]\s*)([""']?)([^""'\s,&;}\]]+)(\2)",
-        RegexOptions.Compiled, RegexTimeout);
+        Compiled, RegexTimeout);
 
     private static readonly Regex SqlStringLiteralRegex = new(
         @"N?'(?:''|[^'])*'",
-        RegexOptions.Compiled, RegexTimeout);
+        Compiled, RegexTimeout);
 
     private static readonly Regex SqlHexLiteralRegex = new(
         @"\b0x[0-9a-fA-F]{4,}\b",
-        RegexOptions.Compiled, RegexTimeout);
+        Compiled, RegexTimeout);
 
     private static readonly Regex CreditCardRegex = new(
         @"\b(?:\d[ -]*?){13,19}\b",
-        RegexOptions.Compiled, RegexTimeout);
+        Compiled, RegexTimeout);
 
     private static readonly Regex EmailRegex = new(
         @"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b",
-        RegexOptions.Compiled, RegexTimeout);
+        Compiled, RegexTimeout);
 
     private readonly MaskingOptions _options;
     private readonly List<Regex> _customRegexes = new();
+    private readonly ConcurrentDictionary<string, bool> _sensitiveKeys = new(StringComparer.Ordinal);
     private readonly string _replacement;
+    private readonly string _bearerPattern;
+    private readonly string _connectionStringPattern;
+    private readonly string _uriPattern;
+    private readonly string _inlinePattern;
+    private readonly string _plainPattern;
+    private readonly MatchEvaluator _maskCard;
 
     public SensitiveDataMasker(MaskingOptions? options = null)
     {
         _options = options ?? new MaskingOptions();
         _replacement = string.IsNullOrEmpty(_options.Replacement) ? "***REDACTED***" : _options.Replacement;
 
+        // In a replacement pattern, a dollar sign refers to a group.
+        _plainPattern = _replacement.Replace("$", "$$");
+        _bearerPattern = "$1 " + _plainPattern;
+        _connectionStringPattern = "$1=" + _plainPattern;
+        _uriPattern = "$1://$2:" + _plainPattern + "@";
+        _inlinePattern = "$1$2" + _plainPattern + "$4";
+        _maskCard = match => PassesLuhn(match.Value) ? _replacement : match.Value;
+
         foreach (var pattern in _options.CustomPatterns)
         {
             if (string.IsNullOrWhiteSpace(pattern)) continue;
             try
             {
-                _customRegexes.Add(new Regex(pattern, RegexOptions.Compiled, RegexTimeout));
+                _customRegexes.Add(new Regex(pattern, Compiled, RegexTimeout));
             }
             catch
             {
@@ -79,20 +110,11 @@ public sealed class SensitiveDataMasker : IDataMasker
         if (_options.SensitiveKeys.Contains(key))
             return true;
 
-        var normalized = key.ToLowerInvariant();
-        return normalized.Contains("password") ||
-               normalized.Contains("passwd") ||
-               normalized.Contains("secret") ||
-               normalized.Contains("token") ||
-               normalized.Contains("apikey") ||
-               normalized.Contains("api_key") ||
-               normalized.Contains("api-key") ||
-               normalized.Contains("authorization") ||
-               normalized.Contains("cookie") ||
-               normalized.Contains("credential") ||
-               normalized.Contains("private_key") ||
-               normalized.Contains("privatekey") ||
-               normalized.Contains("connectionstring");
+        if (_sensitiveKeys.TryGetValue(key, out var isSensitive)) return isSensitive;
+
+        isSensitive = ContainsAny(key, SensitiveKeyParts);
+        if (_sensitiveKeys.Count < MaxCachedKeys) _sensitiveKeys[key] = isSensitive;
+        return isSensitive;
     }
 
     public string MaskKeyValue(string key, string? value)
@@ -115,36 +137,26 @@ public sealed class SensitiveDataMasker : IDataMasker
             return input ?? string.Empty;
 
         var result = input!;
+        var traits = TextTraits.Of(result);
 
         try
         {
-            result = BearerRegex.Replace(result, $"$1 {_replacement}");
-            result = JwtRegex.Replace(result, _replacement);
+            if (traits.HasWhiteSpace && (Contains(result, "bearer") || Contains(result, "basic"))) result = BearerRegex.Replace(result, _bearerPattern);
+            if (result.Length >= MinJwtLength && result.IndexOf("eyJ", StringComparison.Ordinal) >= 0) result = JwtRegex.Replace(result, _plainPattern);
 
             if (_options.MaskConnectionStrings)
             {
-                result = ConnectionStringSecretRegex.Replace(result, $"$1={_replacement}");
-                result = UriCredentialsRegex.Replace(result, $"$1://$2:{_replacement}@");
+                if (traits.HasEqualsSign) result = ConnectionStringSecretRegex.Replace(result, _connectionStringPattern);
+                if (traits.HasAt && traits.HasColon) result = UriCredentialsRegex.Replace(result, _uriPattern);
             }
 
-            result = InlineSecretAssignRegex.Replace(result, $"$1$2{_replacement}$4");
+            if ((traits.HasEqualsSign || traits.HasColon) && ContainsAny(result, SecretWords)) result = InlineSecretAssignRegex.Replace(result, _inlinePattern);
 
-            if (_options.MaskCreditCards)
-            {
-                result = CreditCardRegex.Replace(result, match =>
-                {
-                    var digits = 0;
-                    foreach (var ch in match.Value)
-                    {
-                        if (char.IsDigit(ch)) digits++;
-                    }
-                    return digits >= 13 && digits <= 19 && PassesLuhn(match.Value) ? _replacement : match.Value;
-                });
-            }
+            if (_options.MaskCreditCards && traits.LongestNumber >= MinCardDigits) result = CreditCardRegex.Replace(result, _maskCard);
 
-            if (_options.MaskEmails)
+            if (_options.MaskEmails && traits.HasAt)
             {
-                result = EmailRegex.Replace(result, _replacement);
+                result = EmailRegex.Replace(result, _plainPattern);
             }
 
             foreach (var regex in _customRegexes)
@@ -154,10 +166,70 @@ public sealed class SensitiveDataMasker : IDataMasker
         }
         catch (RegexMatchTimeoutException)
         {
-            // Never let regex timeout affect host execution
+            // Nobody knows whether the text contains a secret, so it must not be stored.
+            return _replacement;
         }
 
         return result;
+    }
+
+    private static bool Contains(string text, string word) => text.IndexOf(word, StringComparison.OrdinalIgnoreCase) >= 0;
+
+    private static bool ContainsAny(string text, string[] words)
+    {
+        foreach (var word in words)
+        {
+            if (Contains(text, word)) return true;
+        }
+        return false;
+    }
+
+    /// <summary>Characters of a text that decide which expressions can match at all.</summary>
+    private readonly struct TextTraits
+    {
+        private TextTraits(bool whiteSpace, bool equalsSign, bool colon, bool at, int longestNumber)
+        {
+            HasWhiteSpace = whiteSpace;
+            HasEqualsSign = equalsSign;
+            HasColon = colon;
+            HasAt = at;
+            LongestNumber = longestNumber;
+        }
+
+        public bool HasWhiteSpace { get; }
+        public bool HasEqualsSign { get; }
+        public bool HasColon { get; }
+        public bool HasAt { get; }
+
+        /// <summary>Digits of the longest number, which may contain spaces and hyphens.</summary>
+        public int LongestNumber { get; }
+
+        public static TextTraits Of(string text)
+        {
+            bool whiteSpace = false, equalsSign = false, colon = false, at = false;
+            int digits = 0, longestNumber = 0;
+            foreach (var c in text)
+            {
+                if (c is >= 'A' and <= 'z')
+                {
+                    digits = 0;
+                    continue;
+                }
+
+                if (char.IsDigit(c))
+                {
+                    if (++digits > longestNumber) longestNumber = digits;
+                    continue;
+                }
+
+                if (c is not (' ' or '-')) digits = 0;
+                if (c == '=') equalsSign = true;
+                else if (c == ':') colon = true;
+                else if (c == '@') at = true;
+                else if (char.IsWhiteSpace(c)) whiteSpace = true;
+            }
+            return new TextTraits(whiteSpace, equalsSign, colon, at, longestNumber);
+        }
     }
 
     public string MaskSql(string? sql)
@@ -170,11 +242,12 @@ public sealed class SensitiveDataMasker : IDataMasker
         {
             try
             {
-                result = SqlStringLiteralRegex.Replace(result, "'?'");
-                result = SqlHexLiteralRegex.Replace(result, "0x?");
+                if (result.IndexOf('\'') >= 0) result = SqlStringLiteralRegex.Replace(result, "'?'");
+                if (result.IndexOf("0x", StringComparison.Ordinal) >= 0) result = SqlHexLiteralRegex.Replace(result, "0x?");
             }
             catch (RegexMatchTimeoutException)
             {
+                return _replacement;
             }
         }
 
@@ -219,8 +292,8 @@ public sealed class SensitiveDataMasker : IDataMasker
 
         try
         {
-            var masked = ConnectionStringSecretRegex.Replace(connectionString!, $"$1={_replacement}");
-            masked = UriCredentialsRegex.Replace(masked, $"$1://$2:{_replacement}@");
+            var masked = ConnectionStringSecretRegex.Replace(connectionString!, _connectionStringPattern);
+            masked = UriCredentialsRegex.Replace(masked, _uriPattern);
             return masked;
         }
         catch (RegexMatchTimeoutException)

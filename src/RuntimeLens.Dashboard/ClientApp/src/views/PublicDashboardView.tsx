@@ -1,276 +1,118 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Clock, Globe, Lock, Moon, RefreshCw, ShieldCheck, Sun } from 'lucide-react';
-import type { DashboardWidget, PublicDashboardMeta, WidgetQueryResult } from '../types';
-import { ApiError, apiGet, formatApiError, getBootConfig } from '../lib/api';
-import { usePrefs } from '../lib/i18n';
+import React, { useEffect, useState } from 'react';
+import { Clock, LayoutGrid, Lock, RefreshCw, ShieldCheck } from 'lucide-react';
+import type { PublicDashboardMeta, PublicDashboardResults, PublicDashboardWidgetMeta } from '../types';
 import { SelectDropdown } from '../components/SelectDropdown';
-import { Badge, EmptyState, ErrorState } from '../components/UiPrimitives';
-import { COL_SPAN_CLASSES, WidgetVisualization } from './DashboardsView';
+import { ConnectionBadge, LanguagePicker, ThemeButton } from '../components/TopBar';
+import { Badge, EmptyState, ErrorState, LoadingState } from '../components/UiPrimitives';
+import { WidgetCard } from '../components/WidgetGrid';
+import { WidgetView } from '../components/WidgetView';
+import { ApiError } from '../lib/api';
+import { getBootConfig } from '../lib/config';
+import { usePrefs } from '../lib/i18n';
+import { type QueryResult, useQuery } from '../lib/useQuery';
+import { getTitle, useBodyHeight } from '../lib/widgets';
 
-interface PublicDashboardViewProps {
-  token: string;
-}
+const Centered: React.FC<{ children: React.ReactNode }> = ({ children }) => (
+  <main className="flex min-h-screen items-center justify-center bg-surface-0 p-4">
+    <div className="rl-panel w-full max-w-md">{children}</div>
+  </main>
+);
 
-const RANGE_LABELS: Record<string, string> = {
-  '5m': 'Range5m',
-  '15m': 'Range15m',
-  '30m': 'Range30m',
-  '1h': 'Range1h',
-  '3h': 'Range3h',
-  '6h': 'Range6h',
-  '12h': 'Range12h',
-  '24h': 'Range24h',
-  '7d': 'Range7d',
-};
-
-export const PublicDashboardView: React.FC<PublicDashboardViewProps> = ({ token }) => {
-  const { t, lang, setLang, theme, toggleTheme, supportedLanguages } = usePrefs();
-  const cfg = getBootConfig();
-
-  const [meta, setMeta] = useState<PublicDashboardMeta | null>(null);
-  const [notFound, setNotFound] = useState(false);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const [retrySeq, setRetrySeq] = useState(0);
-  const [loading, setLoading] = useState(true);
-  const [range, setRange] = useState<string>('15m');
-  const [refreshTick, setRefreshTick] = useState(0);
-  const [isRefreshing, setIsRefreshing] = useState(false);
-  const [widgetResults, setWidgetResults] = useState<Record<string, WidgetQueryResult>>({});
-
-  const langOptions = useMemo(
-    () =>
-      supportedLanguages.map((l) => ({
-        value: l.code,
-        label: l.nativeName,
-        description: l.englishName !== l.nativeName ? l.englishName : undefined,
-        badge: l.direction === 'rtl' ? `${l.code.toUpperCase()} · RTL` : l.code.toUpperCase(),
-      })),
-    [supportedLanguages]
-  );
+/** Read-only page behind a shared link. It refreshes itself, because such links often run on a wall display. */
+export const PublicDashboardView: React.FC<{ token: string }> = ({ token }) => {
+  const { t } = usePrefs();
+  const path = `/api/public/dashboards/${encodeURIComponent(token)}`;
+  const [refreshKey, setRefreshKey] = useState(0);
+  const [selectedRange, setSelectedRange] = useState('');
+  const query = useQuery<PublicDashboardMeta>(path, undefined, refreshKey);
+  const results = useQuery<PublicDashboardResults>(`${path}/widgets`, { range: selectedRange }, refreshKey);
+  const { data } = query;
+  const refreshMs = Math.max(15, data?.cacheSeconds ?? 15) * 1000;
 
   useEffect(() => {
-    let cancelled = false;
-    setLoading(true);
-    setNotFound(false);
-    setLoadError(null);
+    const id = setInterval(() => {
+      if (document.visibilityState === 'visible') setRefreshKey((n) => n + 1);
+    }, refreshMs);
+    return () => clearInterval(id);
+  }, [refreshMs]);
 
-    apiGet<PublicDashboardMeta>(`/api/public/dashboards/${encodeURIComponent(token)}`)
-      .then((res) => {
-        if (cancelled) return;
-        setMeta(res);
-        setRange(res.defaultRange || '15m');
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        if (err instanceof ApiError && err.status === 404) {
-          setNotFound(true);
-        } else {
-          setLoadError(formatApiError(err, 'Failed to load public dashboard'));
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [token, retrySeq]);
-
-  const loadWidgets = useCallback(
-    async (dash: PublicDashboardMeta, activeRange: string, signal?: AbortSignal) => {
-      setIsRefreshing(true);
-      try {
-        const pairs = await Promise.all(
-          dash.widgets.map(async (w) => {
-            try {
-              const res = await apiGet<WidgetQueryResult>(
-                `/api/public/dashboards/${encodeURIComponent(token)}/widgets/${encodeURIComponent(w.id)}`,
-                { range: activeRange },
-                signal
-              );
-              return [w.id, res] as const;
-            } catch {
-              return [w.id, undefined] as const;
-            }
-          })
-        );
-        if (signal?.aborted) return;
-        const next: Record<string, WidgetQueryResult> = {};
-        for (const [id, res] of pairs) {
-          if (res) next[id] = res;
-        }
-        setWidgetResults(next);
-      } finally {
-        if (!signal?.aborted) setIsRefreshing(false);
-      }
-    },
-    [token]
-  );
-
+  const title = data ? getTitle(data.name, t) : '';
   useEffect(() => {
-    if (!meta) return;
-    const ctrl = new AbortController();
-    loadWidgets(meta, range, ctrl.signal);
-    return () => ctrl.abort();
-  }, [meta, range, refreshTick, loadWidgets]);
+    if (title) document.title = `${title} · RuntimeLens`;
+  }, [title]);
 
-  const rangeOptions = useMemo(
-    () =>
-      (meta?.allowedRanges ?? ['15m', '1h', '6h', '24h']).map((code) => ({
-        value: code,
-        label: RANGE_LABELS[code] ? t(RANGE_LABELS[code]) : code,
-      })),
-    [meta, t]
-  );
-
-  if (loading) {
+  if (query.error instanceof ApiError && query.error.kind === 'notFound') {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-surface-0 text-xs text-ink-muted">
-        {t('Loading')}
-      </div>
+      <Centered>
+        <EmptyState icon={<Lock className="h-5 w-5" />} title={t('PublicNotFoundTitle')} subtitle={t('PublicNotFoundDesc')} />
+      </Centered>
     );
   }
+  if (!data) return <Centered>{query.error ? <ErrorState error={query.error} onRetry={query.reload} /> : <LoadingState />}</Centered>;
 
-  if (loadError) {
-    return (
-      <div className="min-h-screen bg-surface-0 text-ink-primary flex items-center justify-center p-6">
-        <div className="rl-panel max-w-md w-full">
-          <ErrorState error={loadError} onRetry={() => setRetrySeq((n) => n + 1)} />
-        </div>
-      </div>
-    );
-  }
-
-  if (notFound || !meta) {
-    return (
-      <div className="flex min-h-screen items-center justify-center bg-surface-0 p-6">
-        <div className="rl-panel max-w-md w-full p-8 text-center space-y-3">
-          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl border border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-400">
-            <Lock className="h-5 w-5" />
-          </div>
-          <h1 className="text-base font-semibold text-ink-primary">{t('PublicNotFoundTitle')}</h1>
-          <p className="text-xs leading-relaxed text-ink-secondary">{t('PublicNotFoundDesc')}</p>
-        </div>
-      </div>
-    );
-  }
-
+  const range = selectedRange || data.defaultRange;
   return (
     <div className="flex min-h-screen flex-col bg-surface-0 text-ink-primary">
-      {/* Standalone Hardened Read-Only Public Header */}
-      <header className="sticky top-0 z-30 border-b border-borderc-subtle bg-surface-1/90 backdrop-blur-md">
-        <div className="mx-auto flex min-h-[58px] w-full max-w-[1920px] flex-wrap items-center justify-between gap-3 px-4 py-2.5 lg:px-5">
-          <div className="flex items-center gap-3 min-w-0">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-surface-2 border border-borderc-strong shadow-sm overflow-hidden">
-              <img src={cfg.iconUrl} alt="RuntimeLens" className="h-7 w-7 object-contain" draggable={false} />
+      <header className="sticky top-0 z-30 flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-borderc-subtle bg-surface-1 px-4 py-2.5 lg:px-6">
+        <div className="flex min-w-0 items-center gap-3">
+          <img src={getBootConfig().iconUrl} alt="" className="h-8 w-8 shrink-0 object-contain" draggable={false} />
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h1 className="truncate text-sm font-semibold tracking-tight">{title}</h1>
+              <Badge tone="neutral">
+                <ShieldCheck className="h-3 w-3" aria-hidden />
+                {t('PublicReadOnlyBadge')}
+              </Badge>
+              <ConnectionBadge isLive />
             </div>
-            <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-2">
-                <h1 className="truncate text-sm sm:text-base font-semibold tracking-tight text-ink-primary">
-                  {meta.name}
-                </h1>
-                <Badge tone="ok">
-                  <ShieldCheck className="h-3 w-3" />
-                  {t('PublicReadOnlyBadge')}
-                </Badge>
-              </div>
-              {meta.description && (
-                <p className="truncate text-[11px] text-ink-muted max-w-2xl">{meta.description}</p>
-              )}
-            </div>
+            {data.description && title === data.name && <p className="truncate text-2xs text-ink-muted">{data.description}</p>}
           </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            {meta.allowTimeRangeSelection && rangeOptions.length > 1 && (
-              <SelectDropdown
-                size="md"
-                align="end"
-                searchable={false}
-                value={range}
-                options={rangeOptions}
-                onChange={setRange}
-                icon={<Clock className="h-3.5 w-3.5 text-brand" />}
-                minMenuWidth={170}
-              />
-            )}
-
-            <button
-              type="button"
-              onClick={() => setRefreshTick((n) => n + 1)}
-              title={t('Refresh')}
-              className="rl-btn h-8 w-8 px-0"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? 'animate-spin text-brand' : ''}`} />
-            </button>
-
-            <SelectDropdown
-              size="md"
-              align="end"
-              searchable={false}
-              value={lang}
-              options={langOptions}
-              onChange={setLang}
-              icon={<Globe className="h-3.5 w-3.5 text-brand" />}
-              ariaLabel="Language"
-              minMenuWidth={205}
-            />
-
-            <button
-              type="button"
-              onClick={toggleTheme}
-              title={theme === 'dark' ? t('ThemeLight') : t('ThemeDark')}
-              className="rl-btn h-8 w-8 px-0"
-              aria-label="Toggle theme"
-            >
-              {theme === 'dark' ? (
-                <Sun className="h-3.5 w-3.5 text-amber-400" />
-              ) : (
-                <Moon className="h-3.5 w-3.5 text-indigo-600" />
-              )}
-            </button>
-          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          {data.allowTimeRangeSelection && data.allowedRanges.length > 1 && (
+            <SelectDropdown align="end" searchable={false} value={range} options={data.allowedRanges.map((id) => ({ value: id, label: t(`Range${id}`, id) }))} onChange={setSelectedRange} icon={<Clock className="h-3.5 w-3.5" />} ariaLabel={t('TimeRange')} />
+          )}
+          <button type="button" onClick={() => setRefreshKey((n) => n + 1)} title={t('Refresh')} aria-label={t('Refresh')} className="rl-btn w-8 px-0">
+            <RefreshCw className="h-3.5 w-3.5" />
+          </button>
+          <LanguagePicker />
+          <ThemeButton />
         </div>
       </header>
 
-      {/* Public 12-Column Widget Grid */}
-      <main className="mx-auto w-full max-w-[1920px] flex-1 p-4 lg:p-5">
-        {meta.widgets.length > 0 ? (
-          <div className="grid grid-cols-1 md:grid-cols-12 gap-4">
-            {meta.widgets.map((w) => {
-              const spanCls = COL_SPAN_CLASSES[w.w] ?? 'md:col-span-6 xl:col-span-6';
-              const widgetStub: DashboardWidget = {
-                id: w.id,
-                title: w.title,
-                description: w.description,
-                type: w.type,
-                dataSource: 'OverviewKpis',
-                x: 0,
-                y: 0,
-                w: w.w,
-                h: w.h,
-                warningThreshold: w.warningThreshold,
-                criticalThreshold: w.criticalThreshold,
-              };
-              return (
-                <div key={w.id} className={`rl-panel flex flex-col overflow-hidden ${spanCls}`}>
-                  <div className="rl-panel-header">
-                    <span className="truncate text-xs font-semibold text-ink-primary">{w.title}</span>
-                    <Badge tone="neutral">{w.type}</Badge>
-                  </div>
-                  <div className="flex-1">
-                    <WidgetVisualization widget={widgetStub} result={widgetResults[w.id]} />
-                  </div>
-                </div>
-              );
-            })}
+      <main className="w-full flex-1 p-4 lg:p-6">
+        {data.widgets.length > 0 ? (
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-12">
+            {data.widgets.map((widget) => (
+              <WidgetCard key={widget.id} widget={widget}>
+                <PublicWidget widget={widget} query={results} />
+              </WidgetCard>
+            ))}
           </div>
         ) : (
-          <div className="rl-panel">
-            <EmptyState icon={<ShieldCheck className="h-5 w-5" />} title={t('NoData')} />
-          </div>
+          <section className="rl-panel">
+            <EmptyState icon={<LayoutGrid className="h-5 w-5" />} title={t('DashboardEmpty')} />
+          </section>
         )}
       </main>
+    </div>
+  );
+};
+
+const PublicWidget: React.FC<{ widget: PublicDashboardWidgetMeta; query: QueryResult<PublicDashboardResults> }> = ({ widget, query }) => {
+  const { t } = usePrefs();
+  const result = query.data?.results[widget.id];
+  const minHeight = useBodyHeight(widget);
+  if (result) {
+    return (
+      <div className={`transition-opacity ${query.isStale ? 'opacity-50' : ''}`}>
+        <WidgetView widget={widget} result={result} />
+      </div>
+    );
+  }
+  return (
+    <div className="flex items-center justify-center p-4 text-center text-xs text-ink-muted" style={{ minHeight }}>
+      {query.error ? <ErrorState error={query.error} onRetry={query.reload} compact /> : query.data ? t('NoData') : <LoadingState compact />}
     </div>
   );
 };

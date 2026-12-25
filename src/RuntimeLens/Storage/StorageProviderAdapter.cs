@@ -1,17 +1,23 @@
 using RuntimeLens.Abstractions;
 using RuntimeLens.Abstractions.Models;
+using RuntimeLens.Analytics;
 using RuntimeLens.Options;
 
 namespace RuntimeLens.Storage;
 
 /// <summary>
 /// Adapter enabling legacy custom <see cref="IStorageProvider"/> implementations to work seamlessly
-/// with v2.0 <see cref="IRuntimeLensStore"/> features (logs, metrics, runtime snapshots, dashboards, alerts).
+/// with <see cref="IRuntimeLensStore"/> features (logs, metrics, runtime snapshots, dashboards, alerts, analytics, topology).
+/// Spans are kept by the custom provider; recent spans are also aggregated in memory so that analytics never have to load them.
 /// </summary>
-public sealed class StorageProviderAdapter : IRuntimeLensStore
+public sealed class StorageProviderAdapter : IRuntimeLensStore, ISpanRollupStore, IServiceLinkStore, IMetricNameStore
 {
+    private const int SeedLimit = 5000;
+
     private readonly IStorageProvider _inner;
     private readonly InMemoryStorageProvider _fallback;
+    private readonly SemaphoreSlim _seedLock = new(1, 1);
+    private volatile bool _seeded;
 
     public string ProviderName => $"Custom ({_inner.GetType().Name})";
 
@@ -21,15 +27,19 @@ public sealed class StorageProviderAdapter : IRuntimeLensStore
         _fallback = new InMemoryStorageProvider(storageOptions ?? new StorageOptions(), retentionOptions);
     }
 
-    public ValueTask StoreAsync(TraceSnapshot snapshot, CancellationToken cancellationToken = default)
-        => _inner.StoreAsync(snapshot, cancellationToken);
+    public async ValueTask StoreAsync(TraceSnapshot snapshot, CancellationToken cancellationToken = default)
+    {
+        if (!TelemetryNormalizer.TryPrepareForStorage(snapshot)) return;
+        await _inner.StoreAsync(snapshot, cancellationToken).ConfigureAwait(false);
+        _fallback.Add(snapshot);
+    }
 
     public async ValueTask StoreTracesBatchAsync(IReadOnlyList<TraceSnapshot> snapshots, CancellationToken cancellationToken = default)
     {
         if (snapshots is null) return;
         for (var i = 0; i < snapshots.Count; i++)
         {
-            await _inner.StoreAsync(snapshots[i], cancellationToken).ConfigureAwait(false);
+            await StoreAsync(snapshots[i], cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -44,8 +54,44 @@ public sealed class StorageProviderAdapter : IRuntimeLensStore
 
     public async ValueTask<IReadOnlyList<TraceSnapshot>> GetTraceSpansAsync(string traceId, CancellationToken cancellationToken = default)
     {
-        var all = await _inner.SearchTracesAsync(traceId, cancellationToken).ConfigureAwait(false);
-        return all.Where(s => s.TraceId.Equals(traceId, StringComparison.OrdinalIgnoreCase)).OrderBy(s => s.StartTimestampUtc).ToList();
+        if (string.IsNullOrWhiteSpace(traceId)) return [];
+        var stored = await _inner.SearchTracesAsync(traceId, cancellationToken).ConfigureAwait(false);
+        var recent = await _fallback.GetTraceSpansAsync(traceId, cancellationToken).ConfigureAwait(false);
+        return recent.Concat(stored.Where(s => s.TraceId.Equals(traceId, StringComparison.OrdinalIgnoreCase)))
+            .GroupBy(s => s.SpanId, StringComparer.OrdinalIgnoreCase)
+            .Select(g => g.First())
+            .OrderBy(s => s.StartTimestampUtc)
+            .ToList();
+    }
+
+    public async ValueTask<IReadOnlyList<SpanRollup>> QuerySpanRollupsAsync(SpanRollupQuery query, CancellationToken cancellationToken = default)
+    {
+        await EnsureSeededAsync(cancellationToken).ConfigureAwait(false);
+        return await _fallback.QuerySpanRollupsAsync(query, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async ValueTask<IReadOnlyList<ServiceLink>> GetServiceLinksAsync(DateTime fromUtc, DateTime toUtc, CancellationToken cancellationToken = default)
+    {
+        await EnsureSeededAsync(cancellationToken).ConfigureAwait(false);
+        return await _fallback.GetServiceLinksAsync(fromUtc, toUtc, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Aggregates spans that the custom provider kept from earlier runs, once and only when analytics are requested.</summary>
+    private async Task EnsureSeededAsync(CancellationToken cancellationToken)
+    {
+        if (_seeded) return;
+        await _seedLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (_seeded) return;
+            var stored = await _inner.GetTracesAsync(SeedLimit, 0, cancellationToken).ConfigureAwait(false);
+            foreach (var span in stored.OrderBy(s => s.StartTimestampUtc)) _fallback.Add(span);
+            _seeded = true;
+        }
+        finally
+        {
+            _seedLock.Release();
+        }
     }
 
     public async ValueTask<IReadOnlyList<TraceSnapshot>> GetTracesInRangeAsync(DateTime? fromUtc, DateTime? toUtc, string? serviceName = null, string? environment = null, string? instanceId = null, int limit = 5000, CancellationToken cancellationToken = default)
@@ -77,6 +123,9 @@ public sealed class StorageProviderAdapter : IRuntimeLensStore
 
     public ValueTask<IReadOnlyList<string>> GetMetricNamesAsync(CancellationToken cancellationToken = default)
         => _fallback.GetMetricNamesAsync(cancellationToken);
+
+    ValueTask<IReadOnlyList<string>> IMetricNameStore.GetMetricNamesAsync(IReadOnlyCollection<string> serviceNames, CancellationToken cancellationToken)
+        => ((IMetricNameStore)_fallback).GetMetricNamesAsync(serviceNames, cancellationToken);
 
     public ValueTask StoreRuntimeSnapshotsBatchAsync(IReadOnlyList<RuntimeMetricsSnapshot> snapshots, CancellationToken cancellationToken = default)
         => _fallback.StoreRuntimeSnapshotsBatchAsync(snapshots, cancellationToken);

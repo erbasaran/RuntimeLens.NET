@@ -17,7 +17,7 @@ public static class AlertEmailTemplateBuilder
         var sev = alert.Severity.ToString().ToUpperInvariant();
         var svc = string.IsNullOrWhiteSpace(alert.ServiceName) ? string.Empty : $" — {alert.ServiceName.Trim()}";
         var testTag = isTest ? "[TEST] " : string.Empty;
-        return $"{prefix} {testTag}[{sev}] {alert.RuleName}{svc}";
+        return SingleLine($"{prefix} {testTag}[{sev}] {alert.RuleName}{svc}");
     }
 
     public static string BuildPlainText(DiagnosticAlert alert, EmailNotificationSettings settings, bool isTest = false)
@@ -41,7 +41,7 @@ public static class AlertEmailTemplateBuilder
         sb.AppendLine("Details:");
         sb.AppendLine(alert.Message);
 
-        var safeLink = BuildSafeDashboardLink(settings.DashboardBaseUrl);
+        var safeLink = BuildAlertLink(settings.DashboardBaseUrl, alert, isTest);
         if (!string.IsNullOrEmpty(safeLink))
         {
             sb.AppendLine();
@@ -70,7 +70,7 @@ public static class AlertEmailTemplateBuilder
         var traceId = Html(string.IsNullOrWhiteSpace(alert.TraceId) ? "—" : alert.TraceId);
         var observed = Html(FormatMetric(alert.TriggerValue));
         var threshold = Html(FormatMetric(alert.ThresholdValue));
-        var safeLink = BuildSafeDashboardLink(settings.DashboardBaseUrl);
+        var safeLink = BuildAlertLink(settings.DashboardBaseUrl, alert, isTest);
         var testBanner = isTest
             ? "<tr><td style=\"background:#0f172a;padding:10px 28px;border-bottom:1px solid #1e293b;\"><span style=\"display:inline-block;background:#1d4ed8;color:#ffffff;font-size:11px;font-weight:700;letter-spacing:0.06em;padding:3px 9px;border-radius:999px;\">TEST DELIVERY</span><span style=\"color:#cbd5e1;font-size:12px;margin-left:10px;\">This is a test alert sent to verify your SMTP channel configuration.</span></td></tr>"
             : string.Empty;
@@ -189,6 +189,36 @@ public static class AlertEmailTemplateBuilder
             return string.Empty;
         }
         return uri.ToString();
+    }
+
+    /// <summary>
+    /// Link to the trace which caused the alert, or to the list of alerts when the alert does not belong to a trace.
+    /// Empty when no valid dashboard address is configured.
+    /// </summary>
+    internal static string BuildAlertLink(string? rawBaseUrl, DiagnosticAlert alert, bool isTest)
+    {
+        var baseUrl = BuildSafeDashboardLink(rawBaseUrl);
+        if (baseUrl.Length == 0 || isTest) return baseUrl;
+
+        var target = string.IsNullOrWhiteSpace(alert.TraceId)
+            ? "view=alerts"
+            : "view=traces&trace=" + Uri.EscapeDataString(alert.TraceId.Trim());
+        var builder = new UriBuilder(baseUrl);
+        var query = builder.Query.TrimStart('?');
+        builder.Query = query.Length == 0 ? target : query + "&" + target;
+        return builder.Uri.AbsoluteUri;
+    }
+
+    /// <summary>Mail headers must not contain line breaks: an alert named by the application must never prevent its own delivery.</summary>
+    private static string SingleLine(string value)
+    {
+        var chars = value.ToCharArray();
+        for (var i = 0; i < chars.Length; i++)
+        {
+            if (char.IsControl(chars[i])) chars[i] = ' ';
+        }
+
+        return new string(chars);
     }
 
     private static string FormatMetric(double? val)

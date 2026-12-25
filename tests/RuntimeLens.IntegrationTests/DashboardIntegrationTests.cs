@@ -3,11 +3,16 @@ using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
 using AwesomeAssertions;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.Hosting;
+using RuntimeLens.AspNetCore.Extensions;
 using RuntimeLens.Dashboard.Authentication;
+using RuntimeLens.Dashboard.Extensions;
 using RuntimeLens.Dashboard.Localization;
 using RuntimeLens.Dashboard.Options;
 using Xunit;
@@ -21,6 +26,17 @@ public class DashboardIntegrationTests : IClassFixture<WebApplicationFactory<Pro
     public DashboardIntegrationTests(WebApplicationFactory<Program> factory)
     {
         _client = factory.CreateClient();
+    }
+
+    /// <summary>Telemetry is processed in the background, so a request becomes visible shortly after its response.</summary>
+    private async Task<string> GetUntilAsync(string address, Func<string, bool> isReady, CancellationToken ct)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            var body = await _client.GetStringAsync(address, ct);
+            if (isReady(body) || attempt == 60) return body;
+            await Task.Delay(100, ct);
+        }
     }
 
     [Fact]
@@ -38,15 +54,26 @@ public class DashboardIntegrationTests : IClassFixture<WebApplicationFactory<Pro
         var html = await response.Content.ReadAsStringAsync(ct);
         html.Should().Contain("RuntimeLens");
         html.Should().Contain("<html");
-        html.Should().Contain("const useUtcTimestamp = 'true' === 'true'");
-        html.Should().Contain("defaultTimeRange: '15m'");
+        html.Should().Contain("\"useUtcTimestamp\":true");
+        html.Should().Contain("\"defaultTimeRange\":\"15m\"");
         html.Should().Contain("/assets/icon.png");
-        html.Should().Contain("\"en\":");
-        html.Should().Contain("\"tr\":");
-        html.Should().Contain("\"de\":");
-        html.Should().Contain("\"fr\":");
-        html.Should().Contain("\"ar\":");
         html.Should().Contain("\"direction\":\"rtl\"");
+        response.Headers.GetValues("Content-Security-Policy").First().Should().Contain("script-src 'self';");
+
+        // Translations are a cacheable asset instead of being part of every page
+        var bootAddress = System.Text.RegularExpressions.Regex.Match(html, "/runtimelens/assets/boot\\.js\\?v=[0-9a-f]+").Value;
+        var bootResp = await _client.GetAsync(bootAddress, ct);
+        bootResp.Headers.CacheControl!.ToString().Should().Contain("immutable");
+        var boot = await bootResp.Content.ReadAsStringAsync(ct);
+        foreach (var language in new[] { "en", "tr", "de", "fr", "ar" }) boot.Should().Contain($"\"{language}\":{{");
+
+        // Unchanged assets are not transferred again, and large ones are compressed
+        using var conditional = new HttpRequestMessage(HttpMethod.Get, bootAddress);
+        conditional.Headers.TryAddWithoutValidation("If-None-Match", bootResp.Headers.ETag!.ToString());
+        (await _client.SendAsync(conditional, ct)).StatusCode.Should().Be(HttpStatusCode.NotModified);
+        using var compressed = new HttpRequestMessage(HttpMethod.Get, "/runtimelens/assets/app.js");
+        compressed.Headers.TryAddWithoutValidation("Accept-Encoding", "gzip, br");
+        (await _client.SendAsync(compressed, ct)).Content.Headers.ContentEncoding.Should().Equal("br");
 
         // Embedded zero-CDN CSS, JS & icon.png assets
         var cssResp = await _client.GetAsync("/runtimelens/assets/styles.css", ct);
@@ -93,13 +120,77 @@ public class DashboardIntegrationTests : IClassFixture<WebApplicationFactory<Pro
         }
     }
 
+    [Theory]
+    [InlineData(null, null, "en", "en,tr,de,fr,ar")]
+    [InlineData(null, "tr", "tr", "en,tr,de,fr,ar")]
+    [InlineData("tr", null, "tr", "tr")]
+    [InlineData("tr-TR,EN,tr", null, "tr", "tr,en")]
+    [InlineData("tr,en", "en", "en", "tr,en")]
+    [InlineData("ar,de", "fr", "ar", "ar,de")]
+    public async Task Languages_ShouldBeLimitedToTheConfiguredOnes(string? languages, string? defaultLanguage, string expectedDefault, string expectedOffer)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var host = await new HostBuilder().ConfigureWebHost(web => web.UseTestServer()
+            .ConfigureServices(services =>
+            {
+                services.AddRuntimeLens();
+                services.AddRuntimeLensDashboard(dashboard =>
+                {
+                    if (languages != null) dashboard.Languages = languages.Split(',');
+                    dashboard.DefaultLanguage = defaultLanguage;
+                    dashboard.Access.AllowAnonymousInProduction = true;
+                });
+            })
+            .Configure(app => app.UseRuntimeLensDashboard())).StartAsync(ct);
+        using var client = host.GetTestClient();
+
+        var html = await client.GetStringAsync("/runtimelens", ct);
+        var script = await client.GetStringAsync("/runtimelens/assets/boot.js", ct);
+
+        html.Should().Contain($"<html lang=\"{expectedDefault}\" dir=\"{(expectedDefault == "ar" ? "rtl" : "ltr")}\"").And.Contain($"\"defaultLanguage\":\"{expectedDefault}\"");
+        var config = html[html.IndexOf("\"supportedLanguages\"", StringComparison.Ordinal)..];
+        System.Text.RegularExpressions.Regex.Matches(config, "\"code\":\"(\\w+)\"").Select(m => m.Groups[1].Value).Should().Equal(expectedOffer.Split(','));
+
+        using var translations = JsonDocument.Parse(script[(script.IndexOf("I18N__=", StringComparison.Ordinal) + 7)..].Trim().TrimEnd(';'));
+        translations.RootElement.EnumerateObject().Select(l => l.Name).Should().Equal(expectedOffer.Split(','));
+    }
+
+    [Fact]
+    public void UnknownLanguage_ShouldBeReportedWithTheAvailableOnes()
+    {
+        var configure = () => new ServiceCollection().AddRuntimeLensDashboard(dashboard => dashboard.Languages = ["en", "es"]);
+
+        configure.Should().Throw<ArgumentException>().WithMessage("*'es'*en, tr, de, fr, ar*");
+    }
+
+    [Theory]
+    [InlineData("tr")]
+    [InlineData("de")]
+    [InlineData("fr")]
+    [InlineData("ar")]
+    public void Translations_ShouldBeCompleteAndKeepEveryPlaceholder(string language)
+    {
+        static IEnumerable<string> Placeholders(string text)
+            => System.Text.RegularExpressions.Regex.Matches(text, @"\{\w+\}").Select(m => m.Value).Distinct().Order();
+
+        var english = DashboardLocalization.GetAll("en");
+        var translated = DashboardLocalization.GetAllLocales()[language];
+
+        translated.Keys.Should().BeEquivalentTo(english.Keys);
+        foreach (var (key, text) in english)
+        {
+            translated[key].Should().NotBeNullOrWhiteSpace("{0} needs a translation", key);
+            Placeholders(translated[key]).Should().Equal(Placeholders(text), "{0} must use the same placeholders", key);
+        }
+    }
+
     [Fact]
     public async Task TimeRangeFiltering_ShouldSupportDefault15mDynamicRelativeCalendarAndTwoDateRanges()
     {
         var ct = TestContext.Current.CancellationToken;
         var seed = await _client.GetAsync("/api/diagnostics/fast", ct);
         seed.StatusCode.Should().Be(HttpStatusCode.OK);
-        await Task.Delay(200, ct);
+        await GetUntilAsync("/runtimelens/api/overview?range=30d", body => !body.Contains("\"totalTraces\":0,"), ct);
 
         // 1. Default 15m preset, dynamic relative (45m), calendar (today) include just-captured trace
         foreach (var range in new[] { "15m", "30m", "45m", "today", "week", "30d" })
@@ -152,7 +243,7 @@ public class DashboardIntegrationTests : IClassFixture<WebApplicationFactory<Pro
         content.Should().Contain("p99LatencyMs");
         content.Should().Contain("errorRatePercent");
         content.Should().Contain("runtime");
-        content.Should().Contain("recentTimeline");
+        content.Should().Contain("recentErrors");
         content.Should().Contain("pipelineStats");
     }
 
@@ -168,13 +259,9 @@ public class DashboardIntegrationTests : IClassFixture<WebApplicationFactory<Pro
         r1.Headers.Should().ContainKey("X-Correlation-ID");
         r1.Headers.Should().ContainKey("X-RuntimeLens-TraceId");
 
-        await Task.Delay(200, ct);
-
-        var apmResp = await _client.GetAsync("/runtimelens/api/apm/endpoints", ct);
-        apmResp.StatusCode.Should().Be(HttpStatusCode.OK);
-        var apmJson = await apmResp.Content.ReadAsStringAsync(ct);
         // Both /orders/101 and /orders/202 must group into the route template rather than exploding cardinality
-        apmJson.Should().Contain("api/Diagnostics/orders/{id:int}");
+        var apmJson = await GetUntilAsync("/runtimelens/api/apm/endpoints", body => body.Contains("api/Diagnostics/orders/{id:int}"), ct);
+        apmJson.Should().Contain("api/Diagnostics/orders/{id:int}").And.NotContain("orders/101");
     }
 
     [Fact]
@@ -190,7 +277,7 @@ public class DashboardIntegrationTests : IClassFixture<WebApplicationFactory<Pro
         var firstTraceId = firstResp.Headers.GetValues("X-RuntimeLens-TraceId").First();
         var secondTraceId = secondResp.Headers.GetValues("X-RuntimeLens-TraceId").First();
 
-        await Task.Delay(250, ct);
+        await GetUntilAsync("/runtimelens/api/traces?pageSize=200", body => body.Contains(firstTraceId) && body.Contains(secondTraceId), ct);
 
         var singleResp = await _client.GetAsync($"/runtimelens/api/traces/{firstTraceId}", ct);
         singleResp.StatusCode.Should().Be(HttpStatusCode.OK);
@@ -222,7 +309,8 @@ public class DashboardIntegrationTests : IClassFixture<WebApplicationFactory<Pro
         var errResp = await _client.GetAsync("/api/diagnostics/error", ct);
         errResp.StatusCode.Should().Be(HttpStatusCode.InternalServerError);
 
-        await Task.Delay(250, ct);
+        await GetUntilAsync("/runtimelens/api/logs?query=Simulated&onlyErrors=true", body => body.Contains("Simulated runtime failure"), ct);
+        await GetUntilAsync("/runtimelens/api/exceptions", body => body.Contains("InvalidOperationException"), ct);
 
         // Traces filtered by error
         var errTraces = await _client.GetAsync("/runtimelens/api/traces?onlyErrors=true&category=HTTP", ct);
@@ -318,7 +406,7 @@ public class DashboardIntegrationTests : IClassFixture<WebApplicationFactory<Pro
             if (ds == "LatencyHistogram")
             {
                 using var histDoc = JsonDocument.Parse(await qResp.Content.ReadAsStringAsync(ct));
-                histDoc.RootElement.GetProperty("points")[0].GetProperty("label").GetString().Should().Be("<10ms");
+                histDoc.RootElement.GetProperty("points")[0].GetProperty("label").GetString().Should().Be("<10\u00a0ms");
                 histDoc.RootElement.TryGetProperty("primaryValue", out _).Should().BeTrue();
             }
         }
@@ -446,7 +534,6 @@ public class DashboardIntegrationTests : IClassFixture<WebApplicationFactory<Pro
 
         // Seed a trace + log so widgets have real data
         (await _client.GetAsync("/api/diagnostics/fast", ct)).StatusCode.Should().Be(HttpStatusCode.OK);
-        await Task.Delay(200, ct);
 
         // 1. Create a dashboard containing both a safe KPI/chart widget AND a sensitive LogStream widget
         var dashPayload = """
@@ -503,8 +590,8 @@ public class DashboardIntegrationTests : IClassFixture<WebApplicationFactory<Pro
         pageResp.Headers.GetValues("X-Robots-Tag").Should().Contain("noindex, nofollow, noarchive");
         pageResp.Headers.GetValues("Content-Security-Policy").First().Should().Contain("frame-ancestors 'none'");
         var html = await pageResp.Content.ReadAsStringAsync(ct);
-        html.Should().Contain("publicMode: 'true' === 'true'");
-        html.Should().Contain($"publicToken: '{token}'");
+        html.Should().Contain("\"publicMode\":true");
+        html.Should().Contain($"\"publicToken\":\"{token}\"");
 
         // 5. Public metadata endpoint exposes ONLY the safe widget (sensitive RecentLogs widget stripped)
         var metaResp = await _client.GetAsync($"/runtimelens/api/public/dashboards/{token}", ct);

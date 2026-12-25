@@ -16,8 +16,8 @@ public sealed class DashboardAuthenticationOptions
 
     /// <summary>
     /// Optional secret key used to sign session cookies and ALTCHA Proof-of-Work challenges.
-    /// When omitted, a cryptographically secure signing key is generated automatically per process.
-    /// Configure a stable key (at least 32 characters) to keep sessions valid across server restarts.
+    /// When omitted, sessions are protected with ASP.NET Core Data Protection and stay valid across restarts as long as its keys are kept.
+    /// Configure a key (at least 32 characters) when several servers without shared Data Protection keys serve the dashboard.
     /// </summary>
     public string? SessionSigningKey { get; set; }
 
@@ -129,7 +129,19 @@ public sealed class PublicDashboardOptions
 public sealed class DashboardOptions
 {
     public string RoutePrefix { get; set; } = "/runtimelens";
-    public string DefaultLanguage { get; set; } = "en";
+
+    /// <summary>
+    /// Languages offered to users, in the order of the menu: <c>en</c>, <c>tr</c>, <c>de</c>, <c>fr</c>, and <c>ar</c>. All of them are
+    /// offered when nothing is set. With a single language, the dashboard uses it and hides the language menu.
+    /// </summary>
+    /// <example><code>dashboard.Languages = ["tr", "en"];</code></example>
+    public IList<string> Languages { get; set; } = new List<string>();
+
+    /// <summary>
+    /// Language shown until a user selects another one. By default, and when it is not part of <see cref="Languages"/>, the first
+    /// offered language is used.
+    /// </summary>
+    public string? DefaultLanguage { get; set; }
 
     /// <summary>
     /// Initial default theme for the dashboard UI ("dark" or "light"). Defaults to "dark".

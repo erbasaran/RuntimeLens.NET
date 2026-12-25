@@ -24,6 +24,7 @@ public interface IRuntimeLensStore : IStorageProvider
     ValueTask StoreRuntimeSnapshotsBatchAsync(IReadOnlyList<RuntimeMetricsSnapshot> snapshots, CancellationToken cancellationToken = default);
     ValueTask<IReadOnlyList<RuntimeMetricsSnapshot>> GetRuntimeSnapshotsAsync(DateTime? fromUtc, DateTime? toUtc, string? serviceName = null, string? environment = null, string? instanceId = null, int limit = 500, CancellationToken cancellationToken = default);
 
+    /// <summary>Stores an alert. An alert with the same id is replaced.</summary>
     ValueTask StoreAlertAsync(DiagnosticAlert alert, CancellationToken cancellationToken = default);
     ValueTask<bool> UpdateAlertStateAsync(string alertId, AlertState newState, string? acknowledgedBy = null, CancellationToken cancellationToken = default);
     ValueTask<IReadOnlyList<DiagnosticAlert>> QueryAlertsAsync(AlertQueryOptions queryOptions, CancellationToken cancellationToken = default);

@@ -1,10 +1,15 @@
+using System.Collections.Concurrent;
 using System.Diagnostics.CodeAnalysis;
 using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using RuntimeLens.Abstractions;
 using RuntimeLens.Abstractions.Models;
@@ -15,7 +20,7 @@ namespace RuntimeLens.Dashboard.Security;
 
 /// <summary>
 /// Manages persistent dashboard users, automatic Root Admin seeding, PBKDF2 authentication,
-/// HMAC-SHA256 signed HttpOnly sessions, ALTCHA PoW verification, auth rate limiting, and user audit logging.
+/// protected HttpOnly sessions, ALTCHA PoW verification, auth rate limiting, and user audit logging.
 /// Automatically activates ONLY when BOTH persistent storage (<see cref="IRuntimeLensUserStore"/>)
 /// and <see cref="DashboardAuthenticationOptions.Enabled"/> are enabled.
 /// </summary>
@@ -28,6 +33,18 @@ public sealed class DashboardAuthService : IDisposable
     public const string AllServicesClaimType = "runtimelens:all_services";
     public const string AllowedServicesClaimType = "runtimelens:services";
     public const string RequireLoginItemKey = "RuntimeLens.RequireLogin";
+
+    /// <summary>Holds <c>false</c> when the signed-in account may not administer the dashboard.</summary>
+    internal const string IsAdministratorItemKey = "RuntimeLens.IsAdministrator";
+
+    /// <summary>Default of <see cref="DashboardAuthenticationOptions.Password"/>. It is public and only accepted during development.</summary>
+    internal const string DefaultPassword = "password";
+
+    private const int MaxVerifiedCredentials = 1000;
+    private static readonly TimeSpan VerifiedCredentialLifetime = TimeSpan.FromMinutes(5);
+
+    /// <summary>Clients with Basic authentication sign in with every request, which should not write to the store every time.</summary>
+    private static readonly TimeSpan LastLoginPrecision = TimeSpan.FromMinutes(1);
 
     private const string DummySalt = "AAAAAAAAAAAAAAAAAAAAAA==";
     private static readonly string DummyHash = PasswordHasher.HashPassword("runtimelens-timing-guard").HashBase64;
@@ -49,6 +66,9 @@ public sealed class DashboardAuthService : IDisposable
         [JsonPropertyName("root")]
         public bool IsRoot { get; set; }
 
+        [JsonPropertyName("st")]
+        public string Stamp { get; set; } = string.Empty;
+
         [JsonPropertyName("iat")]
         public long IssuedAtUnix { get; set; }
 
@@ -58,13 +78,29 @@ public sealed class DashboardAuthService : IDisposable
 
     private readonly DashboardOptions _options;
     private readonly IRuntimeLensUserStore? _userStore;
-    private readonly byte[] _sessionKey;
+    private readonly SessionTokenProtector _sessionTokens;
     private readonly SemaphoreSlim _seedGate = new(1, 1);
+    private readonly SemaphoreSlim _userGate = new(1, 1);
+    private readonly byte[] _credentialKey = RandomNumberGenerator.GetBytes(32);
+    private readonly ConcurrentDictionary<string, DateTime> _verifiedCredentials = new(StringComparer.Ordinal);
+    private readonly bool _isDevelopment;
+    private readonly ILogger _logger;
     private volatile bool _rootSeeded;
+    private volatile bool _isLocked;
 
     public AltchaService Altcha { get; }
     public DashboardRateLimiter LoginRateLimiter { get; }
     public DashboardRateLimiter AltchaRateLimiter { get; }
+
+    /// <summary>Counts failed Basic authentication separately, so that a script with an old password does not block the login form.</summary>
+    internal DashboardRateLimiter BasicFailureLimiter { get; }
+
+    /// <summary>True when nobody can sign in, because the application runs in production and still uses the public default password.</summary>
+    internal bool IsLocked => _isLocked;
+
+    /// <summary>Whether the configured password is the public default although the application is not in development.</summary>
+    internal static bool UsesDefaultPassword(DashboardAuthenticationOptions options, IHostEnvironment? environment)
+        => environment?.IsDevelopment() == false && (string.IsNullOrEmpty(options.Password) || options.Password == DefaultPassword);
 
     /// <summary>
     /// True ONLY when persistent storage (<see cref="IRuntimeLensUserStore"/>) is active
@@ -77,28 +113,30 @@ public sealed class DashboardAuthService : IDisposable
     public DashboardAuthService(
         IOptions<DashboardOptions> options,
         IRuntimeLensStore? store = null,
-        IRuntimeLens? engine = null)
+        IRuntimeLens? engine = null,
+        IDataProtectionProvider? dataProtection = null,
+        IHostEnvironment? environment = null,
+        ILogger<DashboardAuthService>? logger = null)
     {
         _options = options?.Value ?? new DashboardOptions();
+        _isDevelopment = environment?.IsDevelopment() ?? true;
+        _logger = logger ?? (ILogger)NullLogger.Instance;
         var resolvedStore = store ?? (engine as RuntimeLensEngine)?.Store;
         _userStore = resolvedStore as IRuntimeLensUserStore;
 
-        byte[] masterKey;
-        if (!string.IsNullOrWhiteSpace(_options.Authentication.SessionSigningKey))
-        {
-            masterKey = SHA256.HashData(Encoding.UTF8.GetBytes(_options.Authentication.SessionSigningKey!));
-        }
-        else
-        {
-            masterKey = RandomNumberGenerator.GetBytes(32);
-        }
+        var configuredKey = string.IsNullOrWhiteSpace(_options.Authentication.SessionSigningKey)
+            ? null
+            : SHA256.HashData(Encoding.UTF8.GetBytes(_options.Authentication.SessionSigningKey));
 
-        _sessionKey = DeriveSubKey(masterKey, "runtimelens-session-v1");
-        var altchaKey = DeriveSubKey(masterKey, "runtimelens-altcha-v1");
+        _sessionTokens = new SessionTokenProtector(configuredKey is null ? null : DeriveSubKey(configuredKey, "runtimelens-session-v1"), dataProtection);
+
+        // Challenges live for minutes only, so their key may change with a restart.
+        var altchaKey = DeriveSubKey(configuredKey ?? RandomNumberGenerator.GetBytes(32), "runtimelens-altcha-v1");
 
         Altcha = new AltchaService(altchaKey, _options.Authentication.AltchaMaxNumber);
         LoginRateLimiter = new DashboardRateLimiter(_options.Authentication.LoginRateLimitPerMinute);
         AltchaRateLimiter = new DashboardRateLimiter(_options.Authentication.AltchaRateLimitPerMinute);
+        BasicFailureLimiter = new DashboardRateLimiter(_options.Authentication.LoginRateLimitPerMinute);
     }
 
     public async Task EnsureRootUserSeededAsync(CancellationToken cancellationToken = default)
@@ -127,6 +165,13 @@ public sealed class DashboardAuthService : IDisposable
                     await _userStore.SaveUserAsync(existingRoot, cancellationToken).ConfigureAwait(false);
                 }
 
+                if (!_isDevelopment && PasswordHasher.VerifyPassword(DefaultPassword, existingRoot.PasswordHash, existingRoot.PasswordSalt))
+                {
+#pragma warning disable CA1848, CA2254 // Written once.
+                    _logger.LogWarning("The RuntimeLens dashboard account {Username} still has the public default password. Change it on the profile page.", existingRoot.Username);
+#pragma warning restore CA1848, CA2254
+                }
+
                 _rootSeeded = true;
                 return;
             }
@@ -135,7 +180,7 @@ public sealed class DashboardAuthService : IDisposable
                 ? "admin"
                 : _options.Authentication.Username.Trim();
             var rootPassword = string.IsNullOrEmpty(_options.Authentication.Password)
-                ? "password"
+                ? DefaultPassword
                 : _options.Authentication.Password;
 
             var byName = existingUsers.FirstOrDefault(u => string.Equals(u.Username, rootUsername, StringComparison.OrdinalIgnoreCase));
@@ -148,6 +193,19 @@ public sealed class DashboardAuthService : IDisposable
                 byName.AllowedServices = new List<string>();
                 await _userStore.SaveUserAsync(byName, cancellationToken).ConfigureAwait(false);
                 _rootSeeded = true;
+                return;
+            }
+
+            if (!_isDevelopment && rootPassword == DefaultPassword)
+            {
+                // Everyone knows this password, so no account is created with it. Once a password is configured, the next start continues here.
+                if (!_isLocked)
+                {
+#pragma warning disable CA1848, CA2254 // Written once.
+                    _logger.LogError("Nobody can sign in to the RuntimeLens dashboard: set DashboardOptions.Authentication.Password to a password of your own. The default is only accepted in the Development environment.");
+#pragma warning restore CA1848, CA2254
+                }
+                _isLocked = true;
                 return;
             }
 
@@ -203,14 +261,66 @@ public sealed class DashboardAuthService : IDisposable
             return null;
         }
 
-        if (!PasswordHasher.VerifyPassword(password, user.PasswordHash, user.PasswordSalt))
+        if (!VerifyPassword(user, password))
         {
             return null;
         }
 
-        user.LastLoginAtUtc = DateTime.UtcNow;
-        await _userStore.SaveUserAsync(user, cancellationToken).ConfigureAwait(false);
-        return user;
+        return await RecordLoginAsync(user, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Runs a change of a stored user. Users are saved as a whole, so two changes at the same time would undo each other.
+    /// </summary>
+    internal async Task ChangeUsersAsync(Func<Task> change, CancellationToken cancellationToken)
+    {
+        await _userGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await change().ConfigureAwait(false);
+        }
+        finally
+        {
+            _userGate.Release();
+        }
+    }
+
+    private async Task<DashboardUser?> RecordLoginAsync(DashboardUser verified, CancellationToken cancellationToken)
+    {
+        if (DateTime.UtcNow - verified.LastLoginAtUtc < LastLoginPrecision) return verified;
+
+        // The account may have been changed or disabled while the password was being verified.
+        DashboardUser? current = null;
+        await ChangeUsersAsync(async () =>
+        {
+            current = await _userStore!.GetUserByIdAsync(verified.Id, cancellationToken).ConfigureAwait(false);
+            if (current is null || !current.IsActive || !string.Equals(current.PasswordHash, verified.PasswordHash, StringComparison.Ordinal))
+            {
+                current = null;
+                return;
+            }
+
+            current.LastLoginAtUtc = DateTime.UtcNow;
+            await _userStore.SaveUserAsync(current, cancellationToken).ConfigureAwait(false);
+        }, cancellationToken).ConfigureAwait(false);
+        return current;
+    }
+
+    /// <summary>
+    /// Verifies a password. A correct one is remembered for a few minutes, because the slow hash would otherwise be calculated for every
+    /// request of a Basic authentication client.
+    /// </summary>
+    private bool VerifyPassword(DashboardUser user, string password)
+    {
+        // The stored hash is part of the key, so a new password takes effect immediately. The password itself is not kept.
+        var key = Convert.ToBase64String(HMACSHA256.HashData(_credentialKey, Encoding.UTF8.GetBytes($"{user.Id}\n{user.PasswordHash}\n{password}")));
+        var now = DateTime.UtcNow;
+        if (_verifiedCredentials.TryGetValue(key, out var expiresUtc) && expiresUtc > now) return true;
+        if (!PasswordHasher.VerifyPassword(password, user.PasswordHash, user.PasswordSalt)) return false;
+
+        if (_verifiedCredentials.Count >= MaxVerifiedCredentials) _verifiedCredentials.Clear();
+        _verifiedCredentials[key] = now + VerifiedCredentialLifetime;
+        return true;
     }
 
     [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Serializes fixed internal SessionTokenPayload DTO.")]
@@ -228,13 +338,12 @@ public sealed class DashboardAuthService : IDisposable
             DisplayName = string.IsNullOrWhiteSpace(user.DisplayName) ? user.Username : user.DisplayName,
             Role = user.Role.ToString(),
             IsRoot = user.IsRoot,
+            Stamp = _sessionTokens.CreatePasswordStamp(user.PasswordHash),
             IssuedAtUnix = now.ToUnixTimeSeconds(),
             ExpiresAtUnix = expires.ToUnixTimeSeconds()
         };
 
-        var payloadBytes = JsonSerializer.SerializeToUtf8Bytes(payload);
-        var signatureBytes = HMACSHA256.HashData(_sessionKey, payloadBytes);
-        var token = $"{Base64UrlEncode(payloadBytes)}.{Base64UrlEncode(signatureBytes)}";
+        var token = _sessionTokens.Protect(JsonSerializer.SerializeToUtf8Bytes(payload));
 
         context.Response.Cookies.Append(SessionCookieName, token, BuildCookieOptions(context, expires));
     }
@@ -253,31 +362,9 @@ public sealed class DashboardAuthService : IDisposable
             return null;
         }
 
-        if (!context.Request.Cookies.TryGetValue(SessionCookieName, out var token) || string.IsNullOrWhiteSpace(token))
-        {
-            return null;
-        }
-
-        var dotIndex = token.IndexOf('.');
-        if (dotIndex <= 0 || dotIndex >= token.Length - 1)
-        {
-            return null;
-        }
-
-        byte[] payloadBytes;
-        byte[] providedSig;
-        try
-        {
-            payloadBytes = Base64UrlDecode(token.Substring(0, dotIndex));
-            providedSig = Base64UrlDecode(token.Substring(dotIndex + 1));
-        }
-        catch (FormatException)
-        {
-            return null;
-        }
-
-        var expectedSig = HMACSHA256.HashData(_sessionKey, payloadBytes);
-        if (providedSig.Length != expectedSig.Length || !CryptographicOperations.FixedTimeEquals(expectedSig, providedSig))
+        if (!context.Request.Cookies.TryGetValue(SessionCookieName, out var token) ||
+            string.IsNullOrWhiteSpace(token) ||
+            !_sessionTokens.TryUnprotect(token, out var payloadBytes))
         {
             return null;
         }
@@ -306,6 +393,12 @@ public sealed class DashboardAuthService : IDisposable
         await EnsureRootUserSeededAsync(cancellationToken).ConfigureAwait(false);
         var liveUser = await _userStore.GetUserByIdAsync(payload.Uid, cancellationToken).ConfigureAwait(false);
         if (liveUser is null || !liveUser.IsActive)
+        {
+            return null;
+        }
+
+        // A changed password ends every session that was opened with the previous one.
+        if (!string.Equals(payload.Stamp, _sessionTokens.CreatePasswordStamp(liveUser.PasswordHash), StringComparison.Ordinal))
         {
             return null;
         }
@@ -395,6 +488,9 @@ public sealed class DashboardAuthService : IDisposable
             : DashboardUserRole.Viewer;
     }
 
+    /// <summary>Whether the request may see and change what is reserved for administrators.</summary>
+    internal static bool IsAdministrator(HttpContext context) => !(context.Items.TryGetValue(IsAdministratorItemKey, out var value) && value is false);
+
     public static bool IsRootPrincipal(ClaimsPrincipal? principal)
         => string.Equals(principal?.FindFirst(IsRootClaimType)?.Value, "true", StringComparison.OrdinalIgnoreCase);
 
@@ -429,10 +525,10 @@ public sealed class DashboardAuthService : IDisposable
             {
                 Id = Guid.NewGuid().ToString("N"),
                 TimestampUtc = DateTime.UtcNow,
-                Username = username,
+                Username = Truncate(username),
                 Role = role,
                 Action = action,
-                Target = target ?? string.Empty,
+                Target = Truncate(target ?? string.Empty),
                 Details = details ?? string.Empty,
                 IpAddress = context.Connection.RemoteIpAddress?.ToString() ?? "local",
                 Success = success
@@ -446,16 +542,19 @@ public sealed class DashboardAuthService : IDisposable
         }
     }
 
+    /// <summary>Names of failed sign-ins are chosen by the caller and can have any length.</summary>
+    private static string Truncate(string value) => value.Length <= 200 ? value : value.Substring(0, 200);
+
     private CookieOptions BuildCookieOptions(HttpContext context, DateTimeOffset? expires)
     {
-        var routePrefix = (_options.RoutePrefix ?? "/runtimelens").TrimEnd('/');
+        var path = context.Request.PathBase.Value + (_options.RoutePrefix ?? "/runtimelens").TrimEnd('/');
         return new CookieOptions
         {
             HttpOnly = true,
             SameSite = SameSiteMode.Strict,
             Secure = context.Request.IsHttps,
             IsEssential = true,
-            Path = string.IsNullOrEmpty(routePrefix) ? "/" : routePrefix,
+            Path = path.Length == 0 ? "/" : path,
             Expires = expires
         };
     }
@@ -465,23 +564,9 @@ public sealed class DashboardAuthService : IDisposable
         return HMACSHA256.HashData(masterKey, Encoding.UTF8.GetBytes(purpose));
     }
 
-    private static string Base64UrlEncode(byte[] bytes)
-        => Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
-
-    private static byte[] Base64UrlDecode(string input)
-    {
-        var padded = input.Replace('-', '+').Replace('_', '/');
-        switch (padded.Length % 4)
-        {
-            case 2: padded += "=="; break;
-            case 3: padded += "="; break;
-        }
-
-        return Convert.FromBase64String(padded);
-    }
-
     public void Dispose()
     {
         _seedGate.Dispose();
+        _userGate.Dispose();
     }
 }

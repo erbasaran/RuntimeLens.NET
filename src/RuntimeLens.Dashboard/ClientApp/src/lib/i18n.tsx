@@ -1,245 +1,148 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import type { LanguageInfo } from '../types';
-import { getBootConfig } from './api';
+import { getBootConfig } from './config';
+import { setFormatLanguage } from './format';
 
-interface PersistedUserPrefs {
-  lang?: string;
-  theme?: 'dark' | 'light';
-  autoRefreshMs?: number;
-  sidebarCollapsed?: boolean;
+export type Theme = 'dark' | 'light';
+/** Fills in `{name}` and picks the singular or plural in `{name|error|errors}` by the value of `name`. */
+function interpolate(text: string, language: string, values: Record<string, string | number>): string {
+  return text.replace(/\{(\w+)(?:\|([^|}]*)\|([^}]*))?\}/g, (match, name: string, singular?: string, plural?: string) => {
+    if (!(name in values)) return match;
+    const value = String(values[name]);
+    if (singular === undefined || plural === undefined) return value;
+    return value === '1' || (language === 'fr' && value === '0') ? singular : plural;
+  });
 }
 
-interface AppPreferencesContextValue {
+export type Translate = (key: string, options?: string | Record<string, string | number>) => string;
+
+interface Preferences {
   lang: string;
-  dir: 'ltr' | 'rtl';
-  theme: 'dark' | 'light';
+  theme: Theme;
   autoRefreshMs: number;
   sidebarCollapsed: boolean;
+}
+
+interface AppPreferencesContextValue extends Preferences {
+  dir: 'ltr' | 'rtl';
   isUserPrefsPersisted: boolean;
   supportedLanguages: LanguageInfo[];
   setLang: (code: string) => void;
-  setTheme: (t: 'dark' | 'light') => void;
   toggleTheme: () => void;
+  setTheme: (theme: Theme) => void;
   setAutoRefreshMs: (ms: number) => void;
-  setSidebarCollapsed: (collapsed: boolean) => void;
   toggleSidebar: () => void;
-  t: (key: string, fallback?: string) => string;
+  t: Translate;
 }
 
 const AppPreferencesContext = createContext<AppPreferencesContextValue | null>(null);
 
-const LANG_STORAGE_KEY = 'runtimelens.lang';
-const THEME_STORAGE_KEY = 'runtimelens.theme';
-const SIDEBAR_STORAGE_KEY = 'runtimelens.sidebar.collapsed';
-const USER_PREFS_PREFIX = 'runtimelens.prefs.';
+// The theme has its own entry because the page applies it before this script runs.
+const THEME_KEY = 'runtimelens.theme';
+const SHARED_KEY = 'runtimelens.prefs';
+const LEGACY_LANGUAGE_KEY = 'runtimelens.lang';
+const LEGACY_SIDEBAR_KEY = 'runtimelens.sidebar.collapsed';
+const MAX_REFRESH_MS = 24 * 3_600_000;
 
-function readUserPrefs(storageKey: string | null): PersistedUserPrefs | null {
-  if (!storageKey) return null;
+function readStorage(key: string): string | null {
   try {
-    const raw = localStorage.getItem(storageKey);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' ? (parsed as PersistedUserPrefs) : null;
+    return localStorage.getItem(key);
   } catch {
     return null;
   }
 }
 
-function sanitizeAutoRefreshMs(value: unknown): number | null {
-  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
-  if (value === 0) return 0;
-  if (value >= 1_000 && value <= 24 * 3_600_000) return Math.round(value);
-  return null;
+function writeStorage(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // Private windows may refuse to store anything.
+  }
+}
+
+function readPreferences(key: string): Partial<Preferences> {
+  try {
+    const value: unknown = JSON.parse(readStorage(key) ?? '{}');
+    return value && typeof value === 'object' ? (value as Partial<Preferences>) : {};
+  } catch {
+    return {};
+  }
+}
+
+const isTheme = (value: unknown): value is Theme => value === 'dark' || value === 'light';
+const isRefreshInterval = (value: unknown): value is number => typeof value === 'number' && (value === 0 || (value >= 1000 && value <= MAX_REFRESH_MS));
+
+function loadPreferences(storageKey: string): Preferences {
+  const { i18n, defaultLanguage, defaultTheme } = getBootConfig(); // i18n only contains the languages that are offered
+  // A signed-in account keeps its own settings; without them, the last ones used in this browser apply.
+  const candidates = [readPreferences(storageKey), readPreferences(SHARED_KEY), { lang: readStorage(LEGACY_LANGUAGE_KEY) ?? undefined, sidebarCollapsed: readStorage(LEGACY_SIDEBAR_KEY) === 'true' }];
+  const pick = <K extends keyof Preferences>(key: K, isValid: (value: unknown) => boolean, fallback: Preferences[K]): Preferences[K] =>
+    (candidates.find((c) => isValid(c[key]))?.[key] as Preferences[K] | undefined) ?? fallback;
+  const storedTheme = readStorage(THEME_KEY);
+
+  return {
+    lang: pick('lang', (value) => typeof value === 'string' && value in i18n, defaultLanguage),
+    theme: pick('theme', isTheme, isTheme(storedTheme) ? storedTheme : defaultTheme === 'light' ? 'light' : 'dark'),
+    autoRefreshMs: pick('autoRefreshMs', isRefreshInterval, 0),
+    sidebarCollapsed: pick('sidebarCollapsed', (value) => typeof value === 'boolean', false),
+  };
 }
 
 export const AppPreferencesProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const cfg = useMemo(() => getBootConfig(), []);
+  const config = getBootConfig();
+  const accountId = config.userManagementEnabled && !config.loginMode && !config.publicMode ? config.currentUser?.id : undefined;
+  const storageKey = accountId ? `${SHARED_KEY}.${accountId}` : SHARED_KEY;
 
-  const userPrefsKey = useMemo(() => {
-    if (cfg.userManagementEnabled && cfg.currentUser?.id && !cfg.loginMode && !cfg.publicMode) {
-      return `${USER_PREFS_PREFIX}${cfg.currentUser.id}`;
-    }
-    return null;
-  }, [cfg.userManagementEnabled, cfg.currentUser?.id, cfg.loginMode, cfg.publicMode]);
+  const [preferences, setPreferences] = useState<Preferences>(() => loadPreferences(storageKey));
+  const { lang, theme } = preferences;
+  const dir = config.supportedLanguages.find((l) => l.code === lang)?.direction === 'rtl' ? 'rtl' : 'ltr';
 
-  const initialUserPrefs = useMemo(() => readUserPrefs(userPrefsKey), [userPrefsKey]);
-
-  const [lang, setLangState] = useState<string>(() => {
-    if (initialUserPrefs?.lang && cfg.i18n[initialUserPrefs.lang]) {
-      return initialUserPrefs.lang;
-    }
-    try {
-      const saved = localStorage.getItem(LANG_STORAGE_KEY);
-      if (saved && cfg.i18n[saved]) return saved;
-    } catch {
-      // ignore storage errors
-    }
-    return cfg.defaultLanguage || 'en';
-  });
-
-  const [theme, setThemeState] = useState<'dark' | 'light'>(() => {
-    if (initialUserPrefs?.theme === 'dark' || initialUserPrefs?.theme === 'light') {
-      return initialUserPrefs.theme;
-    }
-    try {
-      const saved = localStorage.getItem(THEME_STORAGE_KEY);
-      if (saved === 'dark' || saved === 'light') return saved;
-    } catch {
-      // ignore
-    }
-    return cfg.defaultTheme === 'light' ? 'light' : 'dark';
-  });
-
-  const [autoRefreshMs, setAutoRefreshMsState] = useState<number>(() => {
-    if (userPrefsKey) {
-      const restored = sanitizeAutoRefreshMs(initialUserPrefs?.autoRefreshMs);
-      if (restored !== null) return restored;
-    }
-    return 0;
-  });
-
-  const [sidebarCollapsed, setSidebarCollapsedState] = useState<boolean>(() => {
-    if (typeof initialUserPrefs?.sidebarCollapsed === 'boolean') {
-      return initialUserPrefs.sidebarCollapsed;
-    }
-    try {
-      return localStorage.getItem(SIDEBAR_STORAGE_KEY) === 'true';
-    } catch {
-      return false;
-    }
-  });
-
-  const dir: 'ltr' | 'rtl' = useMemo(() => {
-    const info = cfg.supportedLanguages.find((l) => l.code.toLowerCase() === lang.toLowerCase());
-    return info?.direction === 'rtl' || lang.toLowerCase() === 'ar' ? 'rtl' : 'ltr';
-  }, [cfg.supportedLanguages, lang]);
-
-  // Apply DOM attributes + persist globally (for login/anonymous)
-  useEffect(() => {
-    document.documentElement.lang = lang;
-    document.documentElement.dir = dir;
-    try {
-      localStorage.setItem(LANG_STORAGE_KEY, lang);
-    } catch {
-      // ignore
-    }
-  }, [lang, dir]);
+  // Views format numbers while they render, so the language must be set before.
+  setFormatLanguage(lang);
 
   useEffect(() => {
-    document.documentElement.setAttribute('data-theme', theme);
-    try {
-      localStorage.setItem(THEME_STORAGE_KEY, theme);
-    } catch {
-      // ignore
-    }
-  }, [theme]);
+    const root = document.documentElement;
+    root.lang = lang;
+    root.dir = dir;
+    root.setAttribute('data-theme', theme);
+    writeStorage(THEME_KEY, theme);
+    writeStorage(SHARED_KEY, JSON.stringify(preferences));
+    if (storageKey !== SHARED_KEY) writeStorage(storageKey, JSON.stringify(preferences));
+  }, [preferences, storageKey, lang, dir, theme]);
 
-  useEffect(() => {
-    try {
-      localStorage.setItem(SIDEBAR_STORAGE_KEY, String(sidebarCollapsed));
-    } catch {
-      // ignore
-    }
-  }, [sidebarCollapsed]);
+  const change = useCallback((patch: Partial<Preferences>) => setPreferences((current) => ({ ...current, ...patch })), []);
 
-  // Persist complete per-user preference profile when persistent storage + authenticated session is active
-  useEffect(() => {
-    if (!userPrefsKey) return;
-    try {
-      const payload: PersistedUserPrefs = {
-        lang,
-        theme,
-        autoRefreshMs,
-        sidebarCollapsed,
-      };
-      localStorage.setItem(userPrefsKey, JSON.stringify(payload));
-    } catch {
-      // ignore quota/private-mode errors
-    }
-  }, [userPrefsKey, lang, theme, autoRefreshMs, sidebarCollapsed]);
-
-  const setLang = useCallback(
-    (code: string) => {
-      const normalized = code.toLowerCase();
-      if (cfg.i18n[normalized]) {
-        setLangState(normalized);
-      }
+  const t = useCallback<Translate>(
+    (key, options) => {
+      const value = config.i18n[lang]?.[key] ?? config.i18n.en?.[key] ?? (typeof options === 'string' ? options : key);
+      return typeof options === 'object' ? interpolate(value, lang, options) : value;
     },
-    [cfg.i18n]
-  );
-
-  const setTheme = useCallback((next: 'dark' | 'light') => {
-    setThemeState(next);
-  }, []);
-
-  const toggleTheme = useCallback(() => {
-    setThemeState((prev) => (prev === 'dark' ? 'light' : 'dark'));
-  }, []);
-
-  const setAutoRefreshMs = useCallback((ms: number) => {
-    const clean = sanitizeAutoRefreshMs(ms);
-    setAutoRefreshMsState(clean ?? 0);
-  }, []);
-
-  const setSidebarCollapsed = useCallback((collapsed: boolean) => {
-    setSidebarCollapsedState(Boolean(collapsed));
-  }, []);
-
-  const toggleSidebar = useCallback(() => {
-    setSidebarCollapsedState((prev) => !prev);
-  }, []);
-
-  const t = useCallback(
-    (key: string, fallback?: string): string => {
-      const activeDict = cfg.i18n[lang];
-      if (activeDict && activeDict[key]) return activeDict[key];
-      const enDict = cfg.i18n.en;
-      if (enDict && enDict[key]) return enDict[key];
-      return fallback ?? key;
-    },
-    [cfg.i18n, lang]
+    [config, lang]
   );
 
   const value = useMemo<AppPreferencesContextValue>(
     () => ({
-      lang,
+      ...preferences,
       dir,
-      theme,
-      autoRefreshMs,
-      sidebarCollapsed,
-      isUserPrefsPersisted: Boolean(userPrefsKey),
-      supportedLanguages: cfg.supportedLanguages,
-      setLang,
-      setTheme,
-      toggleTheme,
-      setAutoRefreshMs,
-      setSidebarCollapsed,
-      toggleSidebar,
+      isUserPrefsPersisted: Boolean(accountId),
+      supportedLanguages: config.supportedLanguages,
+      setLang: (code) => {
+        if (code in config.i18n) change({ lang: code });
+      },
+      toggleTheme: () => setPreferences((current) => ({ ...current, theme: current.theme === 'dark' ? 'light' : 'dark' })),
+      setTheme: (next) => change({ theme: next }),
+      setAutoRefreshMs: (ms) => change({ autoRefreshMs: isRefreshInterval(ms) ? ms : 0 }),
+      toggleSidebar: () => setPreferences((current) => ({ ...current, sidebarCollapsed: !current.sidebarCollapsed })),
       t,
     }),
-    [
-      lang,
-      dir,
-      theme,
-      autoRefreshMs,
-      sidebarCollapsed,
-      userPrefsKey,
-      cfg.supportedLanguages,
-      setLang,
-      setTheme,
-      toggleTheme,
-      setAutoRefreshMs,
-      setSidebarCollapsed,
-      toggleSidebar,
-      t,
-    ]
+    [preferences, dir, accountId, config, change, t]
   );
 
   return <AppPreferencesContext.Provider value={value}>{children}</AppPreferencesContext.Provider>;
 };
 
 export function usePrefs(): AppPreferencesContextValue {
-  const ctx = useContext(AppPreferencesContext);
-  if (!ctx) throw new Error('usePrefs must be used within AppPreferencesProvider');
-  return ctx;
+  const context = useContext(AppPreferencesContext);
+  if (!context) throw new Error('usePrefs must be used within AppPreferencesProvider');
+  return context;
 }

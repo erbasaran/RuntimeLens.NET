@@ -5,7 +5,15 @@ namespace RuntimeLens.Abstractions.Models;
 /// </summary>
 public sealed class CallTreeNode
 {
-    public string Id { get; set; } = Guid.NewGuid().ToString("N");
+    private string? _id;
+
+    /// <summary>Span identifier of the operation. Generated on first use when not assigned.</summary>
+    public string Id
+    {
+        get => _id ??= Guid.NewGuid().ToString("N");
+        set => _id = value;
+    }
+
     public string OperationName { get; set; } = string.Empty;
     public string Component { get; set; } = "Core";
     public double DurationMs { get; set; }

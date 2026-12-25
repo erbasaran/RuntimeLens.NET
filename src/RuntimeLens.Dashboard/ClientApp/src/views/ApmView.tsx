@@ -1,236 +1,111 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { Globe } from 'lucide-react';
-import type { ApmResponse, GlobalFilterState } from '../types';
-import { apiGet, formatApiError, formatBytes, formatDuration, globalFilterParams, isAbortError } from '../lib/api';
+import React, { useMemo, useState } from 'react';
+import { Activity, Clock, Globe, TriangleAlert } from 'lucide-react';
+import type { ApmResponse, OperationStats } from '../types';
+import { useChartPalette } from '../components/EChart';
+import { OperationTable } from '../components/OperationTable';
+import { SeriesPanels, useSeriesPoints } from '../components/SeriesCharts';
+import { EmptyState, KpiCard, Panel, QueryView, SearchInput } from '../components/UiPrimitives';
+import { getBootConfig } from '../lib/config';
+import { formatDuration, formatNumber, formatPercent, formatRate, includesText } from '../lib/format';
 import { usePrefs } from '../lib/i18n';
-import { EChart, useChartPalette } from '../components/EChart';
-import { Badge, EmptyState, ErrorState, LoadingState, SearchInput } from '../components/UiPrimitives';
+import { globalFilterParams } from '../lib/timeRange';
+import { useQuery } from '../lib/useQuery';
+import type { ViewProps } from './viewProps';
 
-interface ApmViewProps {
-  filters: GlobalFilterState;
-  refreshTick: number;
-  onDrillDownEndpoint: (endpoint: string) => void;
-}
+const CHART_GROUP = 'apm';
 
-export const ApmView: React.FC<ApmViewProps> = ({ filters, refreshTick, onDrillDownEndpoint }) => {
+export const ApmView: React.FC<ViewProps> = ({ filters, refreshKey, navigate, selectRange }) => {
   const { t } = usePrefs();
-  const palette = useChartPalette();
-  const [data, setData] = useState<ApmResponse | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [retrySeq, setRetrySeq] = useState(0);
+  const query = useQuery<ApmResponse>('/api/apm/endpoints', { ...globalFilterParams(filters), points: useSeriesPoints() }, refreshKey);
   const [search, setSearch] = useState('');
-
-  useEffect(() => {
-    const ctrl = new AbortController();
-    setLoading((prev) => prev || !data);
-    apiGet<ApmResponse>('/api/apm/endpoints', globalFilterParams(filters), ctrl.signal)
-      .then((res) => {
-        setData(res);
-        setError(null);
-      })
-      .catch((err) => {
-        if (!ctrl.signal.aborted && !isAbortError(err)) {
-          setError(formatApiError(err, 'Failed to load APM endpoints'));
-        }
-      })
-      .finally(() => {
-        if (!ctrl.signal.aborted) setLoading(false);
-      });
-    return () => ctrl.abort();
-  }, [filters, refreshTick, retrySeq]);
-
-  const filteredEndpoints = useMemo(() => {
-    const list = data?.endpoints ?? [];
-    if (!search.trim()) return list;
-    const q = search.toLowerCase();
-    return list.filter((e) => e.endpoint.toLowerCase().includes(q));
-  }, [data, search]);
-
-  const statusOption = useMemo(() => {
-    const sd = data?.statusDistribution ?? { s2xx: 0, s3xx: 0, s4xx: 0, s5xx: 0 };
-    return {
-      tooltip: {
-        trigger: 'item',
-        backgroundColor: palette.tooltipBg,
-        borderColor: palette.tooltipBorder,
-        textStyle: { color: palette.tooltipText, fontSize: 12 },
-      },
-      legend: { bottom: 0, icon: 'circle', itemWidth: 8, itemHeight: 8, textStyle: { color: palette.muted, fontSize: 11 } },
-      title: {
-        text: String(data?.totalRequests ?? 0),
-        subtext: t('ColRequests'),
-        left: 'center',
-        top: '35%',
-        itemGap: 2,
-        textStyle: { color: palette.text, fontSize: 22, fontWeight: 700 },
-        subtextStyle: { color: palette.muted, fontSize: 11 },
-      },
-      series: [
-        {
-          type: 'pie',
-          radius: ['58%', '78%'],
-          center: ['50%', '43%'],
-          padAngle: 3,
-          itemStyle: { borderRadius: 6 },
-          label: { show: false },
-          data: [
-            { name: '2xx OK', value: sd.s2xx, itemStyle: { color: palette.emerald } },
-            { name: '3xx Redirect', value: sd.s3xx, itemStyle: { color: palette.cyan } },
-            { name: '4xx Client', value: sd.s4xx, itemStyle: { color: palette.amber } },
-            { name: '5xx Server', value: sd.s5xx, itemStyle: { color: palette.rose } },
-          ].filter((x) => x.value > 0),
-        },
-      ],
-    };
-  }, [data, palette, t]);
-
-  const percentileOption = useMemo(() => {
-    const top = filteredEndpoints.slice(0, 8);
-    return {
-      tooltip: {
-        trigger: 'axis',
-        axisPointer: { type: 'shadow' },
-        backgroundColor: palette.tooltipBg,
-        borderColor: palette.tooltipBorder,
-        textStyle: { color: palette.tooltipText, fontSize: 12 },
-      },
-      legend: { top: 0, textStyle: { color: palette.muted, fontSize: 11 } },
-      grid: { top: 32, right: 16, bottom: 32, left: 48 },
-      xAxis: {
-        type: 'category',
-        data: top.map((e) => (e.endpoint.length > 22 ? `${e.endpoint.slice(0, 22)}…` : e.endpoint)),
-        axisLabel: { color: palette.muted, fontSize: 10, fontFamily: 'monospace' },
-        axisLine: { lineStyle: { color: palette.axisLine } },
-      },
-      yAxis: {
-        type: 'value',
-        name: 'ms',
-        nameTextStyle: { color: palette.muted, fontSize: 10 },
-        axisLabel: { color: palette.muted, fontSize: 10 },
-        splitLine: { lineStyle: { color: palette.gridLine, type: 'dashed' } },
-      },
-      series: [
-        { name: 'P50', type: 'bar', barMaxWidth: 14, itemStyle: { color: palette.blue, borderRadius: [4, 4, 0, 0] }, data: top.map((e) => e.p50LatencyMs) },
-        { name: 'P95', type: 'bar', barMaxWidth: 14, itemStyle: { color: palette.amber, borderRadius: [4, 4, 0, 0] }, data: top.map((e) => e.p95LatencyMs) },
-        { name: 'P99', type: 'bar', barMaxWidth: 14, itemStyle: { color: palette.rose, borderRadius: [4, 4, 0, 0] }, data: top.map((e) => e.p99LatencyMs) },
-      ],
-    };
-  }, [filteredEndpoints, palette]);
-
-  if (error && !data) {
-    return (
-      <div className="rl-panel">
-        <ErrorState error={error} onRetry={() => setRetrySeq((n) => n + 1)} />
-      </div>
-    );
-  }
-
-  if (loading && !data) {
-    return (
-      <div className="rl-panel">
-        <LoadingState />
-      </div>
-    );
-  }
+  const operations = useMemo<OperationStats[]>(
+    () => (query.data?.endpoints ?? []).filter((e) => includesText(e.endpoint, search) || includesText(e.serviceName, search)).map(({ endpoint, ...stats }) => ({ ...stats, operationName: endpoint })),
+    [query.data, search]
+  );
 
   return (
-    <div className="space-y-4">
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
-        <div className="rl-panel xl:col-span-4 flex flex-col">
-          <div className="rl-panel-header">
-            <h2 className="text-xs font-semibold">{t('StatusDistribution')}</h2>
-          </div>
-          <div className="p-3 flex-1">
-            {(data?.totalRequests ?? 0) > 0 ? (
-              <EChart option={statusOption} height={260} />
-            ) : (
-              <EmptyState icon={<Globe className="h-5 w-5" />} title={t('NoData')} />
-            )}
-          </div>
-        </div>
+    <QueryView query={query}>
+      {(data) => {
+        const thresholdMs = getBootConfig().slowThresholdMs;
+        return (
+          <div className="space-y-4 lg:space-y-5">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 lg:gap-4 2xl:grid-cols-5">
+              <KpiCard icon={<Activity className="h-4 w-4" />} label={t('TotalTraces')} value={formatNumber(data.totalRequests)} sub={formatRate(data.rps)} trend={data.series.points.map((p) => p.count)} />
+              <KpiCard
+                icon={<Clock className="h-4 w-4" />}
+                label={t('P95Latency')}
+                value={formatDuration(data.p95LatencyMs)}
+                sub={`${t('AvgShort')} ${formatDuration(data.avgLatencyMs)} · P99 ${formatDuration(data.p99LatencyMs)}`}
+                tone={data.totalRequests > 0 && data.p95LatencyMs >= thresholdMs ? 'warn' : 'default'}
+                trend={data.series.points.map((p) => p.p95Ms)}
+              />
+              <KpiCard
+                icon={<TriangleAlert className="h-4 w-4" />}
+                label={t('ErrorRate')}
+                value={formatPercent(data.errorRatePercent, 2)}
+                sub={t('ErrorCount', { count: formatNumber(data.series.points.reduce((sum, p) => sum + p.errorCount, 0)) })}
+                tone={data.errorRatePercent >= 5 ? 'error' : data.errorRatePercent > 0 ? 'warn' : 'default'}
+                trend={data.series.points.map((p) => p.errorCount)}
+              />
+              <StatusPanel distribution={data.statusDistribution} isStale={query.isStale} className="sm:col-span-3 2xl:col-span-2" />
+            </div>
 
-        <div className="rl-panel xl:col-span-8 flex flex-col">
-          <div className="rl-panel-header">
-            <h2 className="text-xs font-semibold">{t('LatencyPercentiles')}</h2>
-          </div>
-          <div className="p-3 flex-1">
-            {filteredEndpoints.length > 0 ? (
-              <EChart option={percentileOption} height={260} />
-            ) : (
-              <EmptyState icon={<Globe className="h-5 w-5" />} title={t('NoSlowOpsData')} />
-            )}
-          </div>
-        </div>
-      </div>
+            <SeriesPanels series={data.series} group={CHART_GROUP} title={t('RequestsOverTime')} isStale={query.isStale} thresholdMs={thresholdMs} summary={data} onSelectRange={selectRange} />
 
-      {/* Route-Template Endpoints Table */}
-      <div className="rl-panel overflow-hidden">
-        <div className="rl-panel-header flex-wrap">
-          <h2 className="text-xs font-semibold">
-            HTTP / APM Endpoints ({filteredEndpoints.length})
-          </h2>
-          <SearchInput
-            value={search}
-            onChange={setSearch}
-            placeholder={t('FilterEndpointsPlaceholder')}
-            size="sm"
-            className="w-full sm:w-64"
-          />
-        </div>
-        <div className="overflow-x-auto">
-          <table className="rl-table">
-            <thead>
-              <tr>
-                <th>{t('ColEndpoint')}</th>
-                <th className="text-end">{t('ColRequests')}</th>
-                <th className="text-end">RPS</th>
-                <th className="text-end">{t('AvgLatency')}</th>
-                <th className="text-end">P50</th>
-                <th className="text-end">P95</th>
-                <th className="text-end">P99</th>
-                <th className="text-end">{t('ColErrorRate')}</th>
-                <th className="text-end">{t('ColMemory')}</th>
-              </tr>
-            </thead>
-            <tbody>
-              {filteredEndpoints.length > 0 ? (
-                filteredEndpoints.map((ep) => (
-                  <tr
-                    key={ep.endpoint}
-                    className="cursor-pointer"
-                    onClick={() => onDrillDownEndpoint(ep.endpoint)}
-                  >
-                    <td className="font-mono font-medium text-brand hover:underline max-w-[340px] truncate" title={ep.endpoint}>
-                      {ep.endpoint}
-                    </td>
-                    <td className="text-end font-mono tabular-nums font-semibold">{ep.count}</td>
-                    <td className="text-end font-mono tabular-nums text-ink-secondary">{ep.rps.toFixed(2)}</td>
-                    <td className="text-end font-mono tabular-nums">{formatDuration(ep.avgLatencyMs)}</td>
-                    <td className="text-end font-mono tabular-nums text-ink-secondary">{formatDuration(ep.p50LatencyMs)}</td>
-                    <td className="text-end font-mono tabular-nums text-amber-600 dark:text-amber-400">{formatDuration(ep.p95LatencyMs)}</td>
-                    <td className="text-end font-mono tabular-nums text-rose-600 dark:text-rose-400">{formatDuration(ep.p99LatencyMs)}</td>
-                    <td className="text-end">
-                      <Badge tone={ep.errorRatePercent > 5 ? 'error' : ep.errorRatePercent > 0 ? 'warn' : 'ok'}>
-                        {ep.errorRatePercent.toFixed(1)}% ({ep.errorCount})
-                      </Badge>
-                    </td>
-                    <td className="text-end font-mono tabular-nums whitespace-nowrap text-ink-secondary">
-                      {formatBytes(ep.avgMemoryBytes)}
-                    </td>
-                  </tr>
-                ))
+            <Panel
+              title={t('Endpoints')}
+              subtitle={t('EndpointsHint')}
+              isStale={query.isStale}
+              actions={<SearchInput value={search} onChange={setSearch} placeholder={t('FilterEndpointsPlaceholder')} className="w-full sm:w-64" />}
+            >
+              {operations.length > 0 ? (
+                <OperationTable detailed operations={operations} initialSort="impactPercent" onSelect={(op) => navigate('traces', { endpoint: op.operationName }, op.serviceName ? { service: op.serviceName } : undefined)} />
               ) : (
-                <tr>
-                  <td colSpan={9}>
-                    <EmptyState icon={<Globe className="h-5 w-5" />} title={t('NoSlowOpsData')} />
-                  </td>
-                </tr>
+                <EmptyState icon={<Globe className="h-5 w-5" />} title={t(search ? 'NoMatches' : 'NoSlowOpsData')} />
               )}
-            </tbody>
-          </table>
-        </div>
+            </Panel>
+          </div>
+        );
+      }}
+    </QueryView>
+  );
+};
+
+/** Response classes as shares of one bar. The labels below carry names and values, so color is not the only distinction. */
+const StatusPanel: React.FC<{ distribution: ApmResponse['statusDistribution']; isStale?: boolean; className?: string }> = ({ distribution, isStale, className }) => {
+  const { t } = usePrefs();
+  const palette = useChartPalette();
+  const total = distribution.s2xx + distribution.s3xx + distribution.s4xx + distribution.s5xx;
+  const classes = [
+    { code: '2xx', label: t('Status2xx'), count: distribution.s2xx, color: palette.ok },
+    { code: '3xx', label: t('Status3xx'), count: distribution.s3xx, color: palette.series[0] },
+    { code: '4xx', label: t('Status4xx'), count: distribution.s4xx, color: palette.warn },
+    { code: '5xx', label: t('Status5xx'), count: distribution.s5xx, color: palette.crit },
+  ];
+  return (
+    <Panel isPlain title={t('StatusDistribution')} isStale={isStale} className={className} bodyClassName="@container flex flex-1 flex-col justify-center px-4 pt-1 pb-3.5">
+      <div className="flex h-2.5 gap-0.5 overflow-hidden rounded-full bg-surface-2" aria-hidden>
+        {classes
+          .filter((c) => c.count > 0)
+          .map((c) => (
+            <div key={c.code} style={{ flexGrow: c.count, minWidth: 4, backgroundColor: c.color }} />
+          ))}
       </div>
-    </div>
+      <dl className="mt-3 grid grid-cols-2 gap-x-3 gap-y-2 @lg:grid-cols-4">
+        {classes.map((c) => (
+          <div key={c.code} className="min-w-0">
+            <dt className="flex items-center gap-1.5 text-2xs text-ink-muted">
+              <span className="h-2 w-2 shrink-0 rounded-[2px]" style={{ backgroundColor: c.color }} aria-hidden />
+              <span className="truncate">
+                <span dir="ltr">{c.code}</span> · {c.label}
+              </span>
+            </dt>
+            <dd className="mt-0.5 text-sm font-semibold tabular-nums">
+              {formatNumber(c.count)} <span className="text-xs font-normal text-ink-muted">{formatPercent(total > 0 ? (c.count / total) * 100 : 0)}</span>
+            </dd>
+          </div>
+        ))}
+      </dl>
+    </Panel>
   );
 };

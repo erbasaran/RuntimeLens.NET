@@ -40,8 +40,7 @@ public class EngineAndScopeTests
             await Task.Delay(50, ct);
         }
 
-        // Allow background queue to process
-        await Task.Delay(100, ct);
+        await engine.FlushAsync(TimeSpan.FromSeconds(10), ct);
         var traces = await engine.Storage.GetTracesAsync(10, cancellationToken: ct);
 
         // Assert
@@ -65,7 +64,7 @@ public class EngineAndScopeTests
         {
         }
 
-        await Task.Delay(100, ct);
+        await engine.FlushAsync(TimeSpan.FromSeconds(10), ct);
         var traces = await engine.Storage.GetTracesAsync(10, cancellationToken: ct);
 
         // Assert
@@ -88,7 +87,7 @@ public class EngineAndScopeTests
         {
         }
 
-        await Task.Delay(100, ct);
+        await engine.FlushAsync(TimeSpan.FromSeconds(10), ct);
         var traces = await engine.Storage.GetTracesAsync(10, cancellationToken: ct);
 
         traces.Should().ContainSingle(t => t.OperationName == "Orders.CreateOrder");
@@ -107,7 +106,7 @@ public class EngineAndScopeTests
             await Task.Delay(55, ct);
         }
 
-        await Task.Delay(100, ct);
+        await engine.FlushAsync(TimeSpan.FromSeconds(10), ct);
         var alerts = engine.Analysis.GetActiveAlerts();
 
         alerts.Should().Contain(a => a.RuleName == "Slow Request Detection");

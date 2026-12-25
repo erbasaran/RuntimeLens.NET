@@ -77,6 +77,23 @@ public class AlertNotificationsTests
         var plain = AlertEmailTemplateBuilder.BuildPlainText(alert, safeCfg, isTest: false);
         plain.Should().Contain("RUNTIMELENS ALERT NOTIFICATION");
         plain.Should().Contain("trace-123");
+        plain.Should().Contain("https://obs.internal.company/runtimelens?view=traces&trace=trace-123");
+        htmlSafe.Should().Contain("https://obs.internal.company/runtimelens?view=traces&amp;trace=trace-123");
+
+        alert.TraceId = string.Empty;
+        AlertEmailTemplateBuilder.BuildPlainText(alert, safeCfg).Should().Contain("runtimelens?view=alerts");
+    }
+
+    [Fact]
+    public void AlertEmailSubject_ShouldBeAValidMailHeaderForAnyRuleName()
+    {
+        var alert = new DiagnosticAlert { RuleName = "Queue\r\nBcc: attacker@example.com", ServiceName = "Orders\nApi", Severity = AlertSeverity.Warning };
+
+        var subject = AlertEmailTemplateBuilder.BuildSubject(alert, new EmailNotificationSettings());
+
+        subject.Should().NotContainAny("\r", "\n");
+        using var mail = new MailMessage { Subject = subject };
+        mail.Subject.Should().Contain("Queue");
     }
 
     [Fact]

@@ -1,5 +1,9 @@
 using System.Globalization;
+using CentralCollector;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.HttpOverrides;
+using RuntimeLens;
+using RuntimeLens.Abstractions;
 using RuntimeLens.Abstractions.Models;
 using RuntimeLens.AspNetCore.Extensions;
 using RuntimeLens.AspNetCore.Ingestion;
@@ -47,13 +51,14 @@ static AlertSeverity GetSeverity(IConfiguration section, string key, AlertSeveri
 var serviceName = GetStr(cfg, "ServiceName", "RuntimeLens-Hub");
 var dataPath = GetStr(cfg, "DataPath", "data/runtimelens.db");
 var dashboardPrefix = GetStr(cfg, "DashboardPrefix", "/runtimelens");
-var defaultLanguage = GetStr(cfg, "DefaultLanguage", "en");
+var languages = GetStr(cfg, "Languages", string.Empty).Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries); // Empty: all languages
+var defaultLanguage = cfg["DefaultLanguage"];
 var defaultTheme = GetStr(cfg, "DefaultTheme", "dark");
 var defaultTimeRange = GetStr(cfg, "DefaultTimeRange", "15m");
 
 var authEnabled = GetBool(cfg, "AuthEnabled", true);
 var adminUsername = GetStr(cfg, "AdminUsername", "admin");
-var adminPassword = GetStr(cfg, "AdminPassword", "ChangeMe!RuntimeLens2026");
+var adminPassword = GetStr(cfg, "AdminPassword", string.Empty);
 var sessionSigningKey = cfg["SessionSigningKey"];
 var requireAltcha = GetBool(cfg, "RequireAltcha", true);
 var sessionTimeoutHours = Math.Clamp(GetInt(cfg, "SessionTimeoutHours", 12), 1, 720);
@@ -61,7 +66,7 @@ var loginRateLimit = Math.Clamp(GetInt(cfg, "LoginRateLimitPerMinute", 15), 3, 6
 var altchaRateLimit = Math.Clamp(GetInt(cfg, "AltchaRateLimitPerMinute", 30), 5, 600);
 
 var ingestRoute = GetStr(cfg, "IngestRoute", "/runtimelens/ingest");
-var ingestApiKey = GetStr(cfg, "IngestApiKey", "ChangeMe-Ingest-Key-2026");
+var ingestApiKey = GetStr(cfg, "IngestApiKey", string.Empty);
 var ingestMaxPayloadMb = Math.Clamp(GetInt(cfg, "IngestMaxPayloadMb", 4), 1, 32);
 
 var retentionDays = Math.Max(0, GetInt(cfg, "RetentionDays", 30));
@@ -70,12 +75,20 @@ var queueCapacity = Math.Clamp(GetInt(cfg, "QueueCapacity", 25_000), 1000, 500_0
 var batchSize = Math.Clamp(GetInt(cfg, "BatchSize", 256), 32, 4096);
 var publicDashboardsEnabled = GetBool(cfg, "PublicDashboardsEnabled", true);
 
-builder.Services.Configure<ForwardedHeadersOptions>(opts =>
+var trustedProxies = GetStr(cfg, "TrustedProxies", string.Empty);
+
+// appsettings.Development.json has sample credentials for a first look. Everywhere else the operator has to choose them.
+if (!builder.Environment.IsDevelopment())
 {
-    opts.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
-    opts.KnownIPNetworks.Clear();
-    opts.KnownProxies.Clear();
-});
+    var problems = CollectorSecurity.FindProblems(authEnabled, adminPassword, sessionSigningKey, ingestApiKey);
+    if (problems.Count > 0)
+    {
+        Console.Error.WriteLine("RuntimeLens Central Collector cannot start:" + string.Concat(problems.Select(p => Environment.NewLine + "  - " + p)));
+        return 1;
+    }
+}
+
+builder.Services.Configure<ForwardedHeadersOptions>(opts => CollectorSecurity.TrustProxies(opts, trustedProxies));
 
 builder.Services.AddRuntimeLens(options =>
 {
@@ -145,9 +158,19 @@ builder.Services.AddRuntimeLensSqliteStorage(sqlite =>
     sqlite.MaxDiskBytes = null; // Inherit single source of truth from RetentionOptions
 });
 
+// Keys next to the telemetry survive a new container, so users stay signed in after an update.
+if (authEnabled && string.IsNullOrWhiteSpace(sessionSigningKey))
+{
+    var dataDirectory = Path.GetDirectoryName(Path.GetFullPath(dataPath))!;
+    builder.Services.AddDataProtection()
+        .SetApplicationName("RuntimeLens.CentralCollector")
+        .PersistKeysToFileSystem(new DirectoryInfo(Path.Combine(dataDirectory, "keys")));
+}
+
 builder.Services.AddRuntimeLensDashboard(dashboard =>
 {
     dashboard.RoutePrefix = dashboardPrefix;
+    dashboard.Languages = languages;
     dashboard.DefaultLanguage = defaultLanguage;
     dashboard.DefaultTheme = defaultTheme;
     dashboard.DefaultTimeRange = defaultTimeRange;
@@ -173,20 +196,33 @@ var app = builder.Build();
 
 app.UseForwardedHeaders();
 
-if (authEnabled && adminPassword == "ChangeMe!RuntimeLens2026")
+if (!authEnabled)
 {
-    app.Logger.LogWarning("RuntimeLens Central Collector is using the default admin password. Set RuntimeLens__AdminPassword via .env or environment variables before exposing to a network.");
+    app.Logger.LogWarning("The dashboard is open to everyone who can reach this server because RuntimeLens__AuthEnabled is false.");
 }
 
-if (ingestApiKey == "ChangeMe-Ingest-Key-2026")
+// A header that is still present was not accepted by the middleware above.
+var untrustedProxyReported = 0;
+app.Use((context, next) =>
 {
-    app.Logger.LogWarning("RuntimeLens Central Collector is using the default ingest API key. Set RuntimeLens__IngestApiKey via .env or environment variables before exposing to a network.");
-}
+    if (Volatile.Read(ref untrustedProxyReported) == 0
+        && context.Request.Headers.ContainsKey("X-Forwarded-For")
+        && !context.Request.Headers.ContainsKey("X-Original-For")
+        && Interlocked.Exchange(ref untrustedProxyReported, 1) == 0)
+    {
+        app.Logger.LogWarning(
+            "Forwarded headers from {RemoteIp} are ignored. If this is your reverse proxy, add its address or network to RuntimeLens__TrustedProxies.",
+            context.Connection.RemoteIpAddress);
+    }
+
+    return next(context);
+});
 
 app.MapGet("/", () => Results.Redirect(dashboardPrefix));
-app.MapGet("/healthz", () => Results.Ok(new
+// Tells whether the process works. A full disk is reported as "degraded" with status 200, because a restart would not help.
+app.MapGet("/healthz", (IRuntimeLens engine) => Results.Ok(new
 {
-    status = "healthy",
+    status = (engine as RuntimeLensEngine)?.LastStorageError is null ? "healthy" : "degraded",
     service = serviceName,
     storage = "SQLite",
     utc = DateTime.UtcNow

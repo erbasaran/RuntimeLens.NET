@@ -13,12 +13,19 @@ namespace RuntimeLens.Metrics;
 public sealed class RuntimeMetricsCollector : IDisposable
 {
     private readonly RuntimeLensOptions _options;
-    private readonly DateTime _startedAtUtc = DateTime.UtcNow;
+    /// <summary>
+    /// CPU, allocation, and GC rates are deltas since the previous sample. Several consumers share one collector, so samples
+    /// taken in quick succession return the same result instead of measuring a meaninglessly short window.
+    /// </summary>
+    private static readonly TimeSpan MinimumSampleWindow = TimeSpan.FromMilliseconds(900);
+
+    private readonly DateTime _startedAtUtc;
     private readonly Process _process;
     private readonly object _sampleLock = new();
 
     private TimeSpan _lastCpuTime;
     private DateTime _lastSampleUtc;
+    private RuntimeMetricsSnapshot? _latest;
 #if NET6_0_OR_GREATER
     private long _lastTotalAllocatedBytes;
 #endif
@@ -33,14 +40,16 @@ public sealed class RuntimeMetricsCollector : IDisposable
         _options = options ?? new RuntimeLensOptions();
         _process = Process.GetCurrentProcess();
         _lastSampleUtc = DateTime.UtcNow;
+        _startedAtUtc = _lastSampleUtc;
 
         try
         {
+            _startedAtUtc = _process.StartTime.ToUniversalTime();
             _lastCpuTime = _process.TotalProcessorTime;
         }
         catch
         {
-            _lastCpuTime = TimeSpan.Zero;
+            // Sandboxed environments may restrict process inspection
         }
 
 #if NET6_0_OR_GREATER
@@ -59,6 +68,10 @@ public sealed class RuntimeMetricsCollector : IDisposable
         lock (_sampleLock)
         {
             var nowUtc = DateTime.UtcNow;
+            if (_latest != null && nowUtc >= _lastSampleUtc && nowUtc - _lastSampleUtc < MinimumSampleWindow)
+            {
+                return _latest;
+            }
             var elapsedSeconds = Math.Max(0.001, (nowUtc - _lastSampleUtc).TotalSeconds);
 
             double cpuPercent = 0.0;
@@ -103,17 +116,15 @@ public sealed class RuntimeMetricsCollector : IDisposable
             {
                 lohBytes = gcInfo.GenerationInfo[3].SizeAfterBytes;
             }
+#if !NET7_0_OR_GREATER
             gcPausePercent = Math.Round(gcInfo.PauseTimePercentage, 2);
+#endif
 #endif
 
 #if NET7_0_OR_GREATER
             var currentPause = GC.GetTotalPauseDuration();
             var pauseDeltaMs = Math.Max(0.0, (currentPause - _lastGcPauseDuration).TotalMilliseconds);
-            var computedPausePct = Math.Round(Math.Min(100.0, (pauseDeltaMs / (elapsedSeconds * 1000.0)) * 100.0), 2);
-            if (computedPausePct > gcPausePercent)
-            {
-                gcPausePercent = computedPausePct;
-            }
+            gcPausePercent = Math.Round(Math.Min(100.0, pauseDeltaMs / (elapsedSeconds * 1000.0) * 100.0), 2);
             _lastGcPauseDuration = currentPause;
 #endif
 
@@ -123,19 +134,14 @@ public sealed class RuntimeMetricsCollector : IDisposable
             var activeIocp = Math.Max(0, maxIocp - availIocp);
 
 #if NET6_0_OR_GREATER
-            var threadPoolThreads = ThreadPool.ThreadCount;
             var pendingWorkItems = ThreadPool.PendingWorkItemCount;
-            if (activeWorkers == 0 && threadPoolThreads > 0)
-            {
-                activeWorkers = threadPoolThreads;
-            }
 #else
             var pendingWorkItems = 0L;
 #endif
 
             _lastSampleUtc = nowUtc;
 
-            return new RuntimeMetricsSnapshot
+            return _latest = new RuntimeMetricsSnapshot
             {
                 TimestampUtc = nowUtc,
                 ServiceName = _options.ServiceName,

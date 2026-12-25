@@ -1,348 +1,207 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { Activity, Cpu, HardDrive, Layers, Server } from 'lucide-react';
-import type { GlobalFilterState, MetricsResponse, RuntimeResponse } from '../types';
-import {
-  apiGet,
-  formatApiError,
-  formatBytes,
-  formatShortTime,
-  formatUptime,
-  globalFilterParams,
-  isAbortError,
-} from '../lib/api';
-import { usePrefs } from '../lib/i18n';
-import { EChart, useChartPalette } from '../components/EChart';
-import { Badge, EmptyState, ErrorState, KpiCard, LoadingState } from '../components/UiPrimitives';
+import React, { useMemo } from 'react';
+import { Cpu, Gauge, MemoryStick, Server, Timer, Waves } from 'lucide-react';
+import type { MetricsResponse, RuntimeInstance, RuntimePoint, RuntimeResponse } from '../types';
+import { useChartPalette } from '../components/EChart';
 import { SelectDropdown } from '../components/SelectDropdown';
+import { ChartPanel } from '../components/SeriesCharts';
+import { type ChartSeries, TimeSeriesChart } from '../components/TimeSeriesChart';
+import { EmptyState, KpiCard, Panel, QueryView } from '../components/UiPrimitives';
+import { formatBytes, formatNumber, formatPercent, formatUptime, formatValue } from '../lib/format';
+import { usePrefs } from '../lib/i18n';
+import { globalFilterParams } from '../lib/timeRange';
+import { useQuery } from '../lib/useQuery';
+import { useRowHeight } from '../lib/viewport';
+import type { ViewProps } from './viewProps';
 
-interface MetricsRuntimeViewProps {
-  filters: GlobalFilterState;
-  refreshTick: number;
-}
+const CHART_GROUP = 'runtime';
+const MAX_SERIES = 8;
 
-export const MetricsRuntimeView: React.FC<MetricsRuntimeViewProps> = ({ filters, refreshTick }) => {
+const getInstanceKey = (instance: RuntimeInstance): string => `${instance.latest.serviceName}|${instance.latest.instanceId}`;
+
+export const MetricsRuntimeView: React.FC<ViewProps> = (props) => (
+  <div className="space-y-6">
+    <RuntimeSection {...props} />
+    <CustomMetrics {...props} />
+  </div>
+);
+
+const RuntimeSection: React.FC<ViewProps> = ({ filters, refreshKey, params, setParams, selectRange }) => {
+  const { t } = usePrefs();
+  const query = useQuery<RuntimeResponse>('/api/runtime', globalFilterParams(filters), refreshKey);
+  return (
+    <QueryView query={query}>
+      {({ instances }) => {
+        const instance = instances.find((i) => getInstanceKey(i) === params.process) ?? instances.find((i) => i.isHost) ?? instances[0];
+        if (!instance) {
+          return (
+            <section className="rl-panel">
+              <EmptyState icon={<Server className="h-5 w-5" />} title={t('NoRuntimeData')} subtitle={t('NoRuntimeDataHint')} />
+            </section>
+          );
+        }
+        const { latest } = instance;
+        return (
+          <div className="space-y-4 lg:space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <SelectDropdown
+                value={getInstanceKey(instance)}
+                onChange={(process) => setParams({ process })}
+                options={instances.map((i) => ({ value: getInstanceKey(i), label: i.latest.serviceName || i.latest.instanceId, description: i.latest.instanceId }))}
+                icon={<Server className="h-3.5 w-3.5" />}
+                ariaLabel={t('LabelInstance')}
+                minMenuWidth={280}
+                className="max-w-full min-w-56"
+              />
+              <span className="text-2xs text-ink-muted">{[latest.frameworkDescription, latest.osDescription].filter(Boolean).join(' · ')}</span>
+            </div>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:gap-4 xl:grid-cols-5">
+              <KpiCard icon={<Cpu className="h-4 w-4" />} label={t('CpuUsage')} value={formatPercent(latest.cpuUsagePercent)} sub={latest.processorCount > 0 ? t('LogicalCoreCount', { count: formatNumber(latest.processorCount) }) : undefined} tone={latest.cpuUsagePercent >= 85 ? 'warn' : 'default'} />
+              <KpiCard icon={<MemoryStick className="h-4 w-4" />} label={t('WorkingSet')} value={formatBytes(latest.workingSetBytes)} sub={`${t('GcHeap')} ${formatBytes(latest.managedHeapBytes)}`} />
+              <KpiCard icon={<Waves className="h-4 w-4" />} label={t('AllocationRate')} value={`${formatBytes(latest.allocationRateBytesPerSec)}/s`} sub={`${t('GcPause')} ${formatPercent(latest.gcPauseTimePercentage)}`} tone={latest.gcPauseTimePercentage >= 10 ? 'warn' : 'default'} />
+              <KpiCard icon={<Gauge className="h-4 w-4" />} label={t('Threads')} value={formatNumber(latest.threadPoolWorkerThreads)} sub={`${t('ThreadQueue')} ${formatNumber(latest.threadPoolQueueLength)}`} tone={latest.threadPoolQueueLength > 100 ? 'warn' : 'default'} />
+              <KpiCard icon={<Timer className="h-4 w-4" />} label={t('Uptime')} value={formatUptime(latest.uptimeSeconds)} />
+            </div>
+            <RuntimeCharts history={instance.history} isStale={query.isStale} selectRange={selectRange} />
+          </div>
+        );
+      }}
+    </QueryView>
+  );
+};
+
+const RuntimeCharts: React.FC<{ history: RuntimePoint[]; isStale: boolean; selectRange: ViewProps['selectRange'] }> = ({ history, isStale, selectRange }) => {
   const { t } = usePrefs();
   const palette = useChartPalette();
-  const [runtime, setRuntime] = useState<RuntimeResponse | null>(null);
-  const [metrics, setMetrics] = useState<MetricsResponse | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [retrySeq, setRetrySeq] = useState(0);
-  const [selectedMetric, setSelectedMetric] = useState('');
 
-  useEffect(() => {
-    const ctrl = new AbortController();
-    setLoading((prev) => prev || (!runtime && !metrics));
-    apiGet<RuntimeResponse>('/api/runtime', globalFilterParams(filters), ctrl.signal)
-      .then((res) => {
-        setRuntime(res);
-        setError(null);
-      })
-      .catch((err) => {
-        if (!ctrl.signal.aborted && !isAbortError(err)) {
-          setError(formatApiError(err, 'Failed to load runtime metrics'));
-        }
-      })
-      .finally(() => {
-        if (!ctrl.signal.aborted) setLoading(false);
-      });
-    return () => ctrl.abort();
-  }, [filters, refreshTick, retrySeq]);
-
-  useEffect(() => {
-    const ctrl = new AbortController();
-    apiGet<MetricsResponse>(
-      '/api/metrics',
-      { ...globalFilterParams(filters), name: selectedMetric || undefined },
-      ctrl.signal
-    )
-      .then((res) => {
-        setMetrics(res);
-        setError(null);
-        if (!selectedMetric && res.selected) setSelectedMetric(res.selected);
-      })
-      .catch((err) => {
-        if (!ctrl.signal.aborted && !isAbortError(err)) {
-          setError((prev) => prev || formatApiError(err, 'Failed to load metrics'));
-        }
-      });
-    return () => ctrl.abort();
-  }, [filters, selectedMetric, refreshTick, retrySeq]);
-
-  const cpuMemOption = useMemo(() => {
-    const hist = runtime?.history?.length
-      ? runtime.history
-      : runtime?.live
-        ? [runtime.live]
-        : [];
-    return {
-      tooltip: {
-        trigger: 'axis',
-        backgroundColor: palette.tooltipBg,
-        borderColor: palette.tooltipBorder,
-        textStyle: { color: palette.tooltipText, fontSize: 12 },
-      },
-      legend: { top: 0, textStyle: { color: palette.muted, fontSize: 11 } },
-      grid: { top: 34, right: 56, bottom: 26, left: 52 },
-      xAxis: {
-        type: 'category',
-        data: hist.map((h) => formatShortTime(h.timestampUtc)),
-        axisLabel: { color: palette.muted, fontSize: 10 },
-        axisLine: { lineStyle: { color: palette.axisLine } },
-      },
-      yAxis: [
-        {
-          type: 'value',
-          name: 'CPU %',
-          min: 0,
-          max: 100,
-          nameTextStyle: { color: palette.muted, fontSize: 10 },
-          axisLabel: { color: palette.muted, fontSize: 10 },
-          splitLine: { lineStyle: { color: palette.gridLine, type: 'dashed' } },
-        },
-        {
-          type: 'value',
-          name: 'MB',
-          nameTextStyle: { color: palette.muted, fontSize: 10 },
-          axisLabel: { color: palette.muted, fontSize: 10 },
-          splitLine: { show: false },
-        },
-      ],
-      series: [
-        {
-          name: t('CpuUsage'),
-          type: 'line',
-          smooth: 0.35,
-          yAxisIndex: 0,
-          symbol: 'none',
-          lineStyle: { width: 2.2, color: palette.cyan },
-          areaStyle: { opacity: 0.16, color: palette.cyan },
-          data: hist.map((h) => Number(h.cpuUsagePercent.toFixed(1))),
-        },
-        {
-          name: `${t('GcHeap')} (MB)`,
-          type: 'line',
-          smooth: 0.35,
-          yAxisIndex: 1,
-          symbol: 'none',
-          lineStyle: { width: 2, color: palette.violet },
-          data: hist.map((h) => Number((h.managedHeapBytes / 1048576).toFixed(1))),
-        },
-        {
-          name: `${t('WorkingSet')} (MB)`,
-          type: 'line',
-          smooth: 0.35,
-          yAxisIndex: 1,
-          symbol: 'none',
-          lineStyle: { width: 2, color: palette.blue, type: 'dashed' },
-          data: hist.map((h) => Number((h.workingSetBytes / 1048576).toFixed(1))),
-        },
-      ],
+  const charts = useMemo(() => {
+    const times = history.map((p) => new Date(p.timestampUtc).getTime());
+    const pick = (key: Exclude<keyof RuntimePoint, 'timestampUtc'>): Array<[number, number]> => history.map((p, i) => [times[i], p[key]]);
+    // Collections are counted since the process started; a restart begins at zero again.
+    const increase = (key: 'gen0Collections' | 'gen1Collections' | 'gen2Collections'): Array<[number, number]> => history.slice(1).map((p, i) => [times[i + 1], Math.max(0, p[key] - history[i][key])]);
+    const latest = history.at(-1);
+    const [c1, c2, c3] = palette.series;
+    const percent = (key: 'cpuUsagePercent' | 'gcPauseTimePercentage') => {
+      const peak = Math.max(...history.map((p) => p[key]));
+      return (v: number) => formatPercent(v, peak < 1 ? 2 : peak < 10 ? 1 : 0);
     };
-  }, [runtime, palette, t]);
+    const list: Array<{ title: string; format: (v: number) => string; max?: number; isBytes?: boolean; series: ChartSeries[] }> = [
+      { title: t('CpuUsage'), format: percent('cpuUsagePercent'), max: Math.max(...history.map((p) => p.cpuUsagePercent)) > 50 ? 100 : undefined, series: [{ name: t('CpuUsage'), color: c1, area: true, data: pick('cpuUsagePercent') }] },
+      { title: t('MemoryHistory'), format: formatBytes, isBytes: true, series: [{ name: t('WorkingSet'), color: c1, summary: formatBytes(latest?.workingSetBytes ?? 0), data: pick('workingSetBytes') }, { name: t('GcHeap'), color: c2, summary: formatBytes(latest?.managedHeapBytes ?? 0), data: pick('managedHeapBytes') }] },
+      { title: t('AllocationRate'), format: (v) => `${formatBytes(v)}/s`, isBytes: true, series: [{ name: t('AllocationRate'), color: c1, area: true, data: pick('allocationRateBytesPerSec') }] },
+      { title: t('GcPause'), format: percent('gcPauseTimePercentage'), series: [{ name: t('GcPause'), color: c1, area: true, data: pick('gcPauseTimePercentage') }] },
+      {
+        title: t('GcCollections'),
+        format: (v) => formatNumber(v),
+        series: [
+          { name: 'Gen 0', color: c1, type: 'bar', stack: 'gc', data: increase('gen0Collections') },
+          { name: 'Gen 1', color: c2, type: 'bar', stack: 'gc', data: increase('gen1Collections') },
+          { name: 'Gen 2', color: c3, type: 'bar', stack: 'gc', data: increase('gen2Collections') },
+        ],
+      },
+      { title: t('ThreadPool'), format: (v) => formatNumber(v), series: [{ name: t('Threads'), color: c1, summary: formatNumber(latest?.threadPoolWorkerThreads ?? 0), data: pick('threadPoolWorkerThreads') }, { name: t('ThreadQueue'), color: c2, summary: formatNumber(latest?.threadPoolQueueLength ?? 0), data: pick('threadPoolQueueLength') }] },
+    ];
+    return list;
+  }, [history, palette, t]);
 
-  const gcThreadOption = useMemo(() => {
-    const hist = runtime?.history?.length
-      ? runtime.history
-      : runtime?.live
-        ? [runtime.live]
-        : [];
-    return {
-      tooltip: {
-        trigger: 'axis',
-        backgroundColor: palette.tooltipBg,
-        borderColor: palette.tooltipBorder,
-        textStyle: { color: palette.tooltipText, fontSize: 12 },
-      },
-      legend: { top: 0, textStyle: { color: palette.muted, fontSize: 11 } },
-      grid: { top: 34, right: 20, bottom: 26, left: 48 },
-      xAxis: {
-        type: 'category',
-        data: hist.map((h) => formatShortTime(h.timestampUtc)),
-        axisLabel: { color: palette.muted, fontSize: 10 },
-        axisLine: { lineStyle: { color: palette.axisLine } },
-      },
-      yAxis: {
-        type: 'value',
-        axisLabel: { color: palette.muted, fontSize: 10 },
-        splitLine: { lineStyle: { color: palette.gridLine, type: 'dashed' } },
-      },
-      series: [
-        { name: t('Threads'), type: 'line', smooth: 0.3, symbol: 'none', lineStyle: { width: 2, color: palette.emerald }, data: hist.map((h) => h.threadPoolWorkerThreads) },
-        { name: t('ThreadQueue'), type: 'bar', barMaxWidth: 14, itemStyle: { color: palette.amber }, data: hist.map((h) => h.threadPoolQueueLength) },
-        { name: 'Gen2 GC', type: 'line', symbol: 'none', lineStyle: { width: 2, color: palette.rose }, data: hist.map((h) => h.gen2Collections) },
-      ],
-    };
-  }, [runtime, palette, t]);
-
-  const customMetricOption = useMemo(() => {
-    const pts = metrics?.series ?? [];
-    return {
-      tooltip: {
-        trigger: 'axis',
-        backgroundColor: palette.tooltipBg,
-        borderColor: palette.tooltipBorder,
-        textStyle: { color: palette.tooltipText, fontSize: 12 },
-      },
-      grid: { top: 20, right: 20, bottom: 26, left: 52 },
-      xAxis: {
-        type: 'category',
-        data: pts.map((p) => formatShortTime(p.timestampUtc)),
-        axisLabel: { color: palette.muted, fontSize: 10 },
-        axisLine: { lineStyle: { color: palette.axisLine } },
-      },
-      yAxis: {
-        type: 'value',
-        axisLabel: { color: palette.muted, fontSize: 10 },
-        splitLine: { lineStyle: { color: palette.gridLine, type: 'dashed' } },
-      },
-      series: [
-        {
-          name: metrics?.selected || 'Metric',
-          type: 'line',
-          smooth: 0.3,
-          symbolSize: 6,
-          lineStyle: { width: 2.2, color: palette.blue },
-          itemStyle: { color: palette.blue },
-          areaStyle: { opacity: 0.16, color: palette.blue },
-          data: pts.map((p) => p.value),
-        },
-      ],
-    };
-  }, [metrics, palette]);
-
-  const live = runtime?.live;
-
-  if (error && !runtime && !metrics) {
+  if (history.length < 2) {
     return (
-      <div className="rl-panel">
-        <ErrorState error={error} onRetry={() => setRetrySeq((n) => n + 1)} />
-      </div>
+      <section className="rl-panel">
+        <EmptyState icon={<Gauge className="h-5 w-5" />} title={t('NoData')} />
+      </section>
     );
   }
+  return (
+    <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:gap-5 2xl:grid-cols-3">
+      {charts.map((chart) => (
+        <ChartPanel key={chart.title} title={chart.title} isEmpty={false} isStale={isStale} height={212}>
+          {(height) => <TimeSeriesChart height={height} group={CHART_GROUP} label={chart.title} format={chart.format} max={chart.max} isBytes={chart.isBytes} series={chart.series} onSelectRange={selectRange} />}
+        </ChartPanel>
+      ))}
+    </div>
+  );
+};
 
-  if (loading && !runtime && !metrics) {
-    return (
-      <div className="rl-panel">
-        <LoadingState />
-      </div>
-    );
-  }
+const CustomMetrics: React.FC<ViewProps> = ({ filters, refreshKey, params, setParams, selectRange }) => {
+  const { t } = usePrefs();
+  const palette = useChartPalette();
+  const chartHeight = useRowHeight(300);
+  const query = useQuery<MetricsResponse>('/api/metrics', { ...globalFilterParams(filters), name: params.metric }, refreshKey);
 
   return (
-    <div className="space-y-4">
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
-        <KpiCard
-          label={t('CpuUsage')}
-          value={`${(live?.cpuUsagePercent ?? 0).toFixed(1)}%`}
-          sub={`${live?.processorCount ?? 0} ${t('LogicalCores')}`}
-          icon={<Cpu className="h-4 w-4" />}
-          accent="cyan"
-        />
-        <KpiCard
-          label={t('GcHeap')}
-          value={formatBytes(live?.managedHeapBytes ?? 0)}
-          sub={`Working Set: ${formatBytes(live?.workingSetBytes ?? 0)}`}
-          icon={<HardDrive className="h-4 w-4" />}
-          accent="violet"
-        />
-        <KpiCard
-          label={t('Threads')}
-          value={String(live?.threadPoolWorkerThreads ?? 0)}
-          sub={`Queue: ${live?.threadPoolQueueLength ?? 0} · IOCP: ${live?.threadPoolCompletionPortThreads ?? 0}`}
-          icon={<Server className="h-4 w-4" />}
-          accent="emerald"
-        />
-        <KpiCard
-          label={t('Uptime')}
-          value={formatUptime(live?.uptimeSeconds ?? 0)}
-          sub={`GC ${live?.gen0Collections ?? 0}/${live?.gen1Collections ?? 0}/${live?.gen2Collections ?? 0}`}
-          icon={<Layers className="h-4 w-4" />}
-          accent="blue"
-        />
-      </div>
-
-      <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
-        <div className="rl-panel flex flex-col">
-          <div className="rl-panel-header">
-            <h2 className="text-xs font-semibold">{t('CpuAndMemory')}</h2>
-          </div>
-          <div className="p-3 flex-1">
-            <EChart option={cpuMemOption} height={250} />
-          </div>
-        </div>
-        <div className="rl-panel flex flex-col">
-          <div className="rl-panel-header">
-            <h2 className="text-xs font-semibold">{t('GcAndThreads')}</h2>
-          </div>
-          <div className="p-3 flex-1">
-            <EChart option={gcThreadOption} height={250} />
-          </div>
-        </div>
-      </div>
-
-      {/* Custom Metrics Explorer */}
-      <div className="rl-panel overflow-hidden">
-        <div className="rl-panel-header flex-wrap">
-          <div className="flex items-center gap-2">
-            <Activity className="h-4 w-4 text-brand" />
-            <h2 className="text-xs font-semibold">{t('Metrics')}</h2>
-          </div>
-          {(metrics?.names?.length ?? 0) > 0 && (
-            <SelectDropdown
-              size="md"
-              align="end"
-              searchable
-              mono
-              value={selectedMetric}
-              onChange={setSelectedMetric}
-              icon={<Activity className="h-3.5 w-3.5" />}
-              options={metrics!.names.map((n) => {
-                const latest = metrics!.latest.find((m) => m.name === n);
-                return {
-                  value: n,
-                  label: n,
-                  badge: latest?.type,
-                };
-              })}
-              minMenuWidth={240}
-              className="w-full sm:w-auto sm:min-w-[220px]"
-            />
-          )}
-        </div>
-
-        {(metrics?.latest?.length ?? 0) > 0 ? (
-          <div className="p-4 space-y-4">
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-              {metrics!.latest.map((m, idx) => (
-                <button
-                  key={`${m.name}-${idx}`}
-                  type="button"
-                  onClick={() => setSelectedMetric(m.name)}
-                  className={`flex h-full flex-col justify-between rounded-xl border p-3 text-start transition-all ${selectedMetric === m.name
-                    ? 'border-brand bg-brand-soft'
-                    : 'border-borderc-subtle bg-surface-2 hover:border-borderc-strong'
-                    }`}
-                >
-                  <div className="flex w-full items-center justify-between gap-2">
-                    <span className="font-mono text-xs font-semibold truncate text-ink-primary" title={m.name}>
-                      {m.name}
-                    </span>
-                    <Badge tone="info">{m.type}</Badge>
-                  </div>
-                  <div className="mt-2 font-mono text-xl font-bold tabular-nums text-ink-primary">
-                    {Number.isInteger(m.value) ? m.value : m.value.toFixed(2)}{' '}
-                    <span className="text-xs font-normal text-ink-muted">{m.unit}</span>
-                  </div>
-                </button>
-              ))}
-            </div>
-            {(metrics?.series?.length ?? 0) > 0 && <EChart option={customMetricOption} height={230} />}
-          </div>
-        ) : (
-          <EmptyState icon={<Activity className="h-5 w-5" />} title={t('NoMetrics')} />
-        )}
-      </div>
-    </div>
+    <QueryView query={query}>
+      {(data) => {
+        if (data.names.length === 0) {
+          return (
+            <Panel title={t('Metrics')}>
+              <EmptyState icon={<Gauge className="h-5 w-5" />} title={t('NoMetricsRecorded')} subtitle={t('NoMetricsRecordedHint')} />
+            </Panel>
+          );
+        }
+        const shown = data.series.slice(0, MAX_SERIES);
+        const series = shown.map((s, index) => ({ name: s.label, color: palette.series[index], data: s.points.map((p): [number, number] => [new Date(p.timestampUtc).getTime(), p.value]) }));
+        return (
+          <Panel
+            title={t('Metrics')}
+            subtitle={t('MetricsHint')}
+            isStale={query.isStale}
+            actions={
+              <SelectDropdown
+                searchable={data.names.length > 8}
+                mono
+                align="end"
+                value={data.selected}
+                onChange={(metric) => setParams({ metric })}
+                options={data.names.map((name) => ({ value: name, label: name }))}
+                ariaLabel={t('Metrics')}
+                minMenuWidth={320}
+                className="max-w-full sm:max-w-md"
+              />
+            }
+            bodyClassName="p-4"
+          >
+            {series.length === 0 ? (
+              <div className="py-16 text-center text-xs text-ink-muted">{t('NoData')}</div>
+            ) : (
+              <>
+                <TimeSeriesChart height={chartHeight} label={data.selected} format={(v) => formatValue(v, data.unit)} series={series} onSelectRange={selectRange} />
+                <div className="mt-4 overflow-x-auto rounded-lg border border-borderc-subtle">
+                  <table className="rl-table">
+                    <thead>
+                      <tr>
+                        <th>{t('Series')}</th>
+                        <th className="text-end">{t('LatestValue')}</th>
+                        <th className="text-end">{t('MinShort')}</th>
+                        <th className="text-end">{t('MaxShort')}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {shown.map((s, index) => {
+                        const values = s.points.map((p) => p.value);
+                        return (
+                          <tr key={s.label}>
+                            <td className="min-w-52">
+                              <span className="flex items-center gap-2 font-mono text-2xs">
+                                <span className="h-2 w-2 shrink-0 rounded-[2px]" style={{ backgroundColor: palette.series[index] }} aria-hidden />
+                                {s.label}
+                              </span>
+                            </td>
+                            {[s.latest, Math.min(...values), Math.max(...values)].map((value, i) => (
+                              <td key={i} className={`text-end whitespace-nowrap tabular-nums ${i === 0 ? 'font-semibold' : 'text-ink-secondary'}`}>
+                                {formatValue(value, data.unit)}
+                              </td>
+                            ))}
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+                {data.series.length > MAX_SERIES && <p className="mt-2 text-2xs text-ink-muted">{t('SeriesTruncated', { shown: MAX_SERIES, total: data.series.length })}</p>}
+              </>
+            )}
+          </Panel>
+        );
+      }}
+    </QueryView>
   );
 };

@@ -2,7 +2,7 @@
 
 **OpenTelemetry interoperability for [RuntimeLens](https://github.com/erbasaran/RuntimeLens.NET) — bridge external `ActivitySource` spans into the embedded RuntimeLens Dashboard and optionally export traces & metrics via OTLP.**
 
-Use this package when you want third-party OpenTelemetry spans (gRPC, MassTransit, Quartz, Azure SDK, custom `ActivitySource`) inside RuntimeLens, or when you want to forward RuntimeLens telemetry via OTLP to OpenTelemetry Collector, Grafana Tempo, Jaeger, Seq, or Elastic APM.
+Use this package to forward RuntimeLens telemetry through OTLP to OpenTelemetry Collector, Grafana Tempo, Jaeger, Seq, or Elastic APM, or to show all sources of an existing OpenTelemetry setup in RuntimeLens. Single additional sources do not need it: `options.Instrumentation.TrackActivitySource("MyCompany.Billing")` is part of the core package.
 
 ## Installation
 
@@ -10,12 +10,12 @@ Use this package when you want third-party OpenTelemetry spans (gRPC, MassTransi
 dotnet add package RuntimeLens.OpenTelemetry
 ```
 
-**Supported Target Frameworks:** `netstandard2.0`, `net8.0`, `net9.0`, `net10.0`
+**Supported Target Frameworks:** `netstandard2.0`, `net8.0`, `net9.0`, `net10.0`, `net11.0`
 
 ## Key Capabilities
 
 - **Inbound `Activity` bridging**: Captures custom and third-party OpenTelemetry `ActivitySource` spans directly into RuntimeLens storage so they render in the Trace Waterfall and Call Tree.
-- **Smart duplicate suppression**: Automatically skips ASP.NET Core, `HttpClient`, ADO.NET, EF Core, and Redis activities already profiled natively by RuntimeLens (and prevents feedback loops on RuntimeLens's own `ActivitySource`).
+- **Smart duplicate suppression**: Automatically skips ASP.NET Core, `HttpClient`, SqlClient, and EF Core activities already profiled natively by RuntimeLens (and prevents feedback loops on RuntimeLens's own `ActivitySource`).
 - **Opt-in OTLP export**: Forward traces and metrics to any OTLP/gRPC endpoint while keeping the embedded zero-CDN RuntimeLens Dashboard active locally.
 
 ## Quick Start
@@ -54,7 +54,7 @@ tracerProviderBuilder.AddRuntimeLensInstrumentation(runtimeLensEngine);
 | `EnableOtlpExporter` | `false` | Enables opt-in OTLP export for traces and metrics |
 | `OtlpEndpoint` | `"http://localhost:4317"` | Target OTLP collector URI |
 | `BridgeExternalActivitiesToRuntimeLens` | `true` | Persists external OpenTelemetry `Activity` spans into RuntimeLens |
-| `AvoidDuplicateInstrumentation` | `true` | Skips HTTP/SQL/EF Core/Redis sources already captured natively |
+| `AvoidDuplicateInstrumentation` | `true` | Skips HTTP, SqlClient, and EF Core sources already captured natively |
 | `ResourceAttributes` | Empty | Extra OpenTelemetry resource attributes attached to exported telemetry |
 
 ## Documentation & Source

@@ -221,10 +221,5 @@ public sealed class AltchaService
                 _consumedChallenges.TryRemove(kv.Key, out _);
             }
         }
-
-        if (_consumedChallenges.Count > 8192)
-        {
-            _consumedChallenges.Clear();
-        }
     }
 }

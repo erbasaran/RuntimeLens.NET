@@ -4,13 +4,15 @@
 
 Attach this package to any EF Core `DbContext` to surface SQL queries, durations, transaction commits/rollbacks, and database failures directly inside the RuntimeLens Trace Waterfall, Dependencies view, and Alerts engine.
 
+> This package monitors the queries of **your application**. Where RuntimeLens stores its own telemetry is a separate choice, see the `RuntimeLens.Storage.*` packages.
+
 ## Installation
 
 ```bash
 dotnet add package RuntimeLens.Integrations.EntityFrameworkCore
 ```
 
-**Supported Target Frameworks:** `net8.0`, `net9.0`, `net10.0`
+**Supported Target Frameworks:** `net8.0`, `net9.0`, `net10.0`, `net11.0`
 
 ## Key Capabilities
 

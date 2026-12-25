@@ -18,7 +18,7 @@ public sealed class SlowRequestDiagnosticsRule : IDiagnosticRule, IAlertRule
 
     public bool Evaluate(TraceSnapshot snapshot, out string reason)
     {
-        if (snapshot.DurationMs > _thresholdMs)
+        if (snapshot.IsEntrySpan() && snapshot.DurationMs > _thresholdMs)
         {
             reason = string.Format(
                 CultureInfo.InvariantCulture,
@@ -42,6 +42,7 @@ public sealed class SlowRequestDiagnosticsRule : IDiagnosticRule, IAlertRule
                 Message = reason,
                 Severity = snapshot.DurationMs > (_thresholdMs * 3) ? AlertSeverity.Critical : AlertSeverity.Warning,
                 TraceId = snapshot.TraceId,
+                OperationName = snapshot.Endpoint.Length > 0 ? snapshot.Endpoint : snapshot.OperationName,
                 ServiceName = snapshot.ServiceName,
                 Environment = snapshot.Environment,
                 InstanceId = snapshot.InstanceId,
@@ -70,7 +71,7 @@ public sealed class HighMemoryDiagnosticsRule : IDiagnosticRule, IAlertRule
 
     public bool Evaluate(TraceSnapshot snapshot, out string reason)
     {
-        if (snapshot.MemoryAllocatedBytes > _thresholdBytes)
+        if (snapshot.IsEntrySpan() && snapshot.MemoryAllocatedBytes > _thresholdBytes)
         {
             double allocatedMb = snapshot.MemoryAllocatedBytes / (1024.0 * 1024.0);
             double thresholdMb = _thresholdBytes / (1024.0 * 1024.0);
@@ -96,6 +97,7 @@ public sealed class HighMemoryDiagnosticsRule : IDiagnosticRule, IAlertRule
                 Message = reason,
                 Severity = snapshot.MemoryAllocatedBytes > (_thresholdBytes * 3) ? AlertSeverity.Critical : AlertSeverity.Warning,
                 TraceId = snapshot.TraceId,
+                OperationName = snapshot.Endpoint.Length > 0 ? snapshot.Endpoint : snapshot.OperationName,
                 ServiceName = snapshot.ServiceName,
                 Environment = snapshot.Environment,
                 InstanceId = snapshot.InstanceId,
@@ -112,14 +114,20 @@ public sealed class HighMemoryDiagnosticsRule : IDiagnosticRule, IAlertRule
 
 public sealed class HighGcDiagnosticsRule : IDiagnosticRule, IAlertRule
 {
+    /// <summary>
+    /// Collections are counted for the whole process, and an occasional full collection is routine. Only several of them while one
+    /// operation runs indicate memory pressure.
+    /// </summary>
+    internal const int Gen2Threshold = 3;
+
     public string RuleId => "RL003_HIGH_GC";
-    public string Name => "High GC Trigger Rate";
+    public string Name => "High GC Activity";
 
     public bool Evaluate(TraceSnapshot snapshot, out string reason)
     {
-        if (snapshot.Gen2Collections > 0 || snapshot.Gen1Collections > 2)
+        if (snapshot.IsEntrySpan() && snapshot.Gen2Collections >= Gen2Threshold)
         {
-            reason = $"Operation '{snapshot.OperationName}' triggered Gen1/Gen2 Garbage Collection (Gen1: {snapshot.Gen1Collections}, Gen2: {snapshot.Gen2Collections}).";
+            reason = $"{snapshot.Gen2Collections} full garbage collections ran during operation '{snapshot.OperationName}' (threshold: {Gen2Threshold}).";
             return true;
         }
 
@@ -136,13 +144,14 @@ public sealed class HighGcDiagnosticsRule : IDiagnosticRule, IAlertRule
                 RuleId = RuleId,
                 RuleName = Name,
                 Message = reason,
-                Severity = snapshot.Gen2Collections > 0 ? AlertSeverity.Critical : AlertSeverity.Warning,
+                Severity = snapshot.Gen2Collections >= Gen2Threshold * 3 ? AlertSeverity.Critical : AlertSeverity.Warning,
                 TraceId = snapshot.TraceId,
+                OperationName = snapshot.Endpoint.Length > 0 ? snapshot.Endpoint : snapshot.OperationName,
                 ServiceName = snapshot.ServiceName,
                 Environment = snapshot.Environment,
                 InstanceId = snapshot.InstanceId,
-                TriggerValue = snapshot.Gen2Collections > 0 ? snapshot.Gen2Collections : snapshot.Gen1Collections,
-                ThresholdValue = snapshot.Gen2Collections > 0 ? 1 : 2
+                TriggerValue = snapshot.Gen2Collections,
+                ThresholdValue = Gen2Threshold
             };
             return true;
         }
@@ -192,6 +201,7 @@ public sealed class SlowSqlDiagnosticsRule : IDiagnosticRule, IAlertRule
                 Message = reason,
                 Severity = snapshot.DurationMs > (_thresholdMs * 3) ? AlertSeverity.Critical : AlertSeverity.Warning,
                 TraceId = snapshot.TraceId,
+                OperationName = snapshot.Endpoint.Length > 0 ? snapshot.Endpoint : snapshot.OperationName,
                 ServiceName = snapshot.ServiceName,
                 Environment = snapshot.Environment,
                 InstanceId = snapshot.InstanceId,
@@ -244,6 +254,7 @@ public sealed class SlowRedisDiagnosticsRule : IDiagnosticRule, IAlertRule
                 Message = reason,
                 Severity = snapshot.DurationMs > (_thresholdMs * 3) ? AlertSeverity.Critical : AlertSeverity.Warning,
                 TraceId = snapshot.TraceId,
+                OperationName = snapshot.Endpoint.Length > 0 ? snapshot.Endpoint : snapshot.OperationName,
                 ServiceName = snapshot.ServiceName,
                 Environment = snapshot.Environment,
                 InstanceId = snapshot.InstanceId,

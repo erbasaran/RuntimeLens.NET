@@ -20,7 +20,7 @@ public sealed class CsvExportProvider : IExportProvider
         if (outputStream is null) return;
 
         var sb = new StringBuilder(4096);
-        sb.AppendLine("TraceId,SpanId,ParentSpanId,OperationName,Category,StartTimestampUtc,DurationMs,MemoryAllocatedBytes,Gen0,Gen1,Gen2,ThreadId,ExceptionType,ExceptionMessage");
+        sb.AppendLine("TraceId,SpanId,ParentSpanId,OperationName,Category,StartTimestampUtc,DurationMs,MemoryAllocatedBytes,Gen0,Gen1,Gen2,ThreadId,ExceptionType,ExceptionMessage,ServiceName,Environment,InstanceId,Kind,Endpoint,HttpStatusCode,DependencySystem,DependencyTarget");
 
         foreach (var s in snapshots)
         {
@@ -39,7 +39,15 @@ public sealed class CsvExportProvider : IExportProvider
               .Append(s.Gen2Collections).Append(',')
               .Append(s.ThreadId).Append(',')
               .Append(Escape(exType)).Append(',')
-              .AppendLine(Escape(exMsg));
+              .Append(Escape(exMsg)).Append(',')
+              .Append(Escape(s.ServiceName)).Append(',')
+              .Append(Escape(s.Environment)).Append(',')
+              .Append(Escape(s.InstanceId)).Append(',')
+              .Append(s.Kind).Append(',')
+              .Append(Escape(s.Endpoint)).Append(',')
+              .Append(s.HttpStatusCode).Append(',')
+              .Append(Escape(s.Dependency?.System ?? string.Empty)).Append(',')
+              .AppendLine(Escape(s.Dependency?.Target ?? string.Empty));
 
             if (sb.Length >= FlushCharThreshold)
             {
@@ -116,6 +124,9 @@ public sealed class CsvExportProvider : IExportProvider
     private static string Escape(string input)
     {
         if (string.IsNullOrEmpty(input)) return string.Empty;
+
+        // Telemetry contains text from outside, which spreadsheet applications must not run as a formula.
+        if (input[0] is '=' or '+' or '-' or '@' or '\t') input = "'" + input;
         if (input.IndexOfAny(new[] { ',', '"', '\n', '\r' }) >= 0)
         {
             return $"\"{input.Replace("\"", "\"\"")}\"";

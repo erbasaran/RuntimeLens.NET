@@ -1,154 +1,94 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { Check, ChevronDown, Timer } from 'lucide-react';
+import React, { useRef, useState } from 'react';
+import { ChevronDown, RefreshCw } from 'lucide-react';
+import { formatUptime } from '../lib/format';
 import { usePrefs } from '../lib/i18n';
+import { Popover } from './Popover';
 import { SelectDropdown } from './SelectDropdown';
+
+const PRESETS_MS = [0, 5_000, 10_000, 30_000, 60_000, 300_000];
 
 interface AutoRefreshPickerProps {
   valueMs: number;
-  onChangeMs: (ms: number) => void;
+  /** A range that ended in the past does not change, so there is nothing to refresh. */
+  isPaused: boolean;
+  isRefreshing: boolean;
+  onChange: (ms: number) => void;
+  onRefresh: () => void;
 }
 
-const PRESETS: Array<{ ms: number; labelKey?: string; label?: string; badge?: string }> = [
-  { ms: 0, labelKey: 'Off' },
-  { ms: 2_000, label: '2s', badge: 'LIVE' },
-  { ms: 5_000, label: '5s', badge: 'LIVE' },
-  { ms: 10_000, label: '10s' },
-  { ms: 30_000, label: '30s' },
-  { ms: 60_000, label: '1m' },
-];
-
-function formatAutoLabel(ms: number, t: (k: string, fb?: string) => string): string {
-  if (!ms || ms <= 0) return t('Off');
-  if (ms < 60_000) return `${Math.round(ms / 1000)}s`;
-  if (ms % 3_600_000 === 0) return `${ms / 3_600_000}h`;
-  return `${Math.round(ms / 60_000)}m`;
-}
-
-export const AutoRefreshPicker: React.FC<AutoRefreshPickerProps> = ({ valueMs, onChangeMs }) => {
+/** Refresh button with the automatic interval next to it. */
+export const AutoRefreshPicker: React.FC<AutoRefreshPickerProps> = ({ valueMs, isPaused, isRefreshing, onChange, onRefresh }) => {
   const { t } = usePrefs();
   const [open, setOpen] = useState(false);
-  const [customAmount, setCustomAmount] = useState<number>(5);
-  const [customUnit, setCustomUnit] = useState<'m' | 'h'>('m');
-  const rootRef = useRef<HTMLDivElement | null>(null);
+  const [amount, setAmount] = useState('15');
+  const [unit, setUnit] = useState('60000');
+  const anchor = useRef<HTMLButtonElement | null>(null);
 
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (e: MouseEvent) => {
-      const target = e.target as Element | null;
-      if (target?.closest('[data-rl-portal]')) return;
-      if (rootRef.current && !rootRef.current.contains(target)) setOpen(false);
-    };
-    const onEsc = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
-    };
-    document.addEventListener('mousedown', onDown);
-    document.addEventListener('keydown', onEsc);
-    return () => {
-      document.removeEventListener('mousedown', onDown);
-      document.removeEventListener('keydown', onEsc);
-    };
-  }, [open]);
-
-  const applyCustom = () => {
-    const maxVal = customUnit === 'h' ? 24 : 1440;
-    const safeVal = Math.max(1, Math.min(maxVal, Math.floor(customAmount || 1)));
-    const nextMs = safeVal * (customUnit === 'h' ? 3_600_000 : 60_000);
-    onChangeMs(nextMs);
+  const label = (ms: number) => (ms > 0 ? formatUptime(ms / 1000) : t('Off'));
+  const select = (ms: number) => {
     setOpen(false);
+    onChange(ms);
+  };
+  const applyCustom = (event: React.FormEvent) => {
+    event.preventDefault();
+    const value = Number(amount) * Number(unit);
+    if (value >= 1000) select(Math.min(86_400_000, Math.round(value)));
   };
 
-  const isActive = valueMs > 0;
+  const isActive = valueMs > 0 && !isPaused;
+  const title = isPaused && valueMs > 0 ? t('RefreshPausedHint') : t('RefreshIntervalLabel');
 
   return (
-    <div className="relative" ref={rootRef}>
+    <div className="flex h-8 shrink-0 items-stretch overflow-hidden rounded-lg border border-borderc-subtle bg-surface-2">
+      <button type="button" onClick={onRefresh} title={t('Refresh')} aria-label={t('Refresh')} className="flex w-8 items-center justify-center text-ink-secondary transition-colors hover:bg-surface-3 hover:text-ink-primary">
+        <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? 'animate-spin text-brand' : ''}`} />
+      </button>
       <button
+        ref={anchor}
         type="button"
         onClick={() => setOpen((o) => !o)}
-        aria-label={t('AutoRefresh')}
+        title={title}
+        aria-label={`${t('RefreshIntervalLabel')}: ${label(valueMs)}`}
         aria-expanded={open}
-        className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-all select-none ${open
-            ? 'border-brand bg-surface-2 text-ink-primary ring-2 ring-brand/20'
-            : isActive
-              ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 hover:border-emerald-500/60'
-              : 'border-borderc-subtle bg-surface-2 text-ink-primary hover:border-borderc-strong hover:bg-surface-3/80'
-          }`}
+        className={`flex min-w-16 items-center justify-between gap-1.5 border-s border-borderc-subtle px-2.5 text-xs font-medium tabular-nums transition-colors hover:bg-surface-3 ${isActive ? 'text-ok-ink' : 'text-ink-secondary'}`}
       >
-        <Timer className={`h-3.5 w-3.5 ${isActive ? 'text-emerald-500 dark:text-emerald-400' : 'text-ink-muted'}`} />
-        <span className="tabular-nums">
-          {t('AutoRefresh')}: {formatAutoLabel(valueMs, t)}
-        </span>
-        {isActive && <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 rl-live-dot" />}
-        <ChevronDown className={`h-3.5 w-3.5 text-ink-muted transition-transform ${open ? 'rotate-180 text-brand' : ''}`} />
+        {label(valueMs)}
+        <ChevronDown className={`h-3.5 w-3.5 text-ink-muted transition-transform ${open ? 'rotate-180' : ''}`} aria-hidden />
       </button>
 
-      {open && (
-        <div className="rl-popover-in absolute end-0 top-10 z-50 w-72 max-w-[calc(100vw-1rem)] rounded-xl border border-borderc-strong bg-surface-1 shadow-elevated overflow-hidden">
-          <div className="border-b border-borderc-subtle bg-surface-2/60 px-3 py-2 text-[10px] font-semibold uppercase tracking-wider text-ink-muted">
-            {t('RefreshIntervalLabel')}
+      <Popover open={open} onClose={() => setOpen(false)} anchor={anchor} align="end" width={264} role="dialog" label={t('RefreshIntervalLabel')}>
+        <div className="space-y-3 p-3">
+          <div className="text-xs font-semibold">{t('RefreshIntervalLabel')}</div>
+          <div className="grid grid-cols-3 gap-1.5">
+            {PRESETS_MS.map((ms) => (
+              <button key={ms} type="button" aria-pressed={valueMs === ms} onClick={() => select(ms)} className={`rl-btn px-1 ${valueMs === ms ? 'rl-chip-active font-semibold' : ''}`}>
+                {label(ms)}
+              </button>
+            ))}
           </div>
-
-          {/* Preset Grid */}
-          <div className="grid grid-cols-3 gap-1.5 p-2.5">
-            {PRESETS.map((p) => {
-              const selected = valueMs === p.ms;
-              return (
-                <button
-                  key={p.ms}
-                  type="button"
-                  onClick={() => {
-                    onChangeMs(p.ms);
-                    setOpen(false);
-                  }}
-                  className={`flex items-center justify-between rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-all ${selected
-                      ? 'border-brand/50 bg-brand-soft text-brand font-semibold'
-                      : 'border-borderc-subtle bg-surface-2/50 text-ink-primary hover:bg-surface-2 hover:border-borderc-strong'
-                    }`}
-                >
-                  <span className="tabular-nums">{p.label ?? t(p.labelKey!)}</span>
-                  {selected && <Check className="h-3 w-3 shrink-0 text-brand" />}
-                </button>
-              );
-            })}
-          </div>
-
-          {/* Custom Minutes / Hours Builder */}
-          <div className="border-t border-borderc-subtle bg-surface-2/30 p-3 space-y-2">
-            <div className="text-[10px] font-semibold uppercase tracking-wider text-ink-muted">
-              {t('CustomInterval')}
-            </div>
+          <form onSubmit={applyCustom} className="space-y-1.5 border-t border-borderc-subtle pt-3">
+            <div className="rl-label">{t('CustomInterval')}</div>
             <div className="flex items-center gap-1.5">
-              <input
-                type="number"
-                min={1}
-                max={customUnit === 'h' ? 24 : 1440}
-                value={customAmount}
-                onChange={(e) => setCustomAmount(Number(e.target.value))}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') applyCustom();
-                }}
-                className="rl-input w-20 font-mono"
-              />
+              <input type="number" min={1} value={amount} onChange={(e) => setAmount(e.target.value)} aria-label={t('CustomInterval')} className="rl-input w-16" />
               <SelectDropdown
-                size="md"
-                searchable={false}
-                value={customUnit}
-                onChange={(v) => setCustomUnit(v as 'm' | 'h')}
+                className="min-w-0 flex-1"
+                value={unit}
+                onChange={setUnit}
                 options={[
-                  { value: 'm', label: t('TimeUnitMinutes') },
-                  { value: 'h', label: t('TimeUnitHours') },
+                  { value: '1000', label: t('TimeUnitSeconds') },
+                  { value: '60000', label: t('TimeUnitMinutes') },
+                  { value: '3600000', label: t('TimeUnitHours') },
                 ]}
-                className="flex-1"
-                minMenuWidth={120}
+                minMenuWidth={110}
+                ariaLabel={t('CustomInterval')}
               />
-            </div>
-            <div className="flex justify-end pt-0.5">
-              <button type="button" className="rl-btn-primary h-7 px-3 text-[11px]" onClick={applyCustom}>
+              <button type="submit" className="rl-btn">
                 {t('Apply')}
               </button>
             </div>
-          </div>
+          </form>
         </div>
-      )}
+      </Popover>
     </div>
   );
 };

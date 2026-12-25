@@ -63,8 +63,7 @@ public class IntegrationsTests : IDisposable
             count.Should().Be(1);
         }
 
-        await engine.FlushAsync(TimeSpan.FromSeconds(2), ct);
-        await Task.Delay(120, ct);
+        await engine.FlushAsync(TimeSpan.FromSeconds(10), ct);
 
         var traces = await engine.Storage.GetTracesAsync(100, cancellationToken: ct);
         var sqlSpans = traces.Where(t => t.SqlDetails != null).ToList();
@@ -101,8 +100,7 @@ public class IntegrationsTests : IDisposable
         Func<Task> timeoutAct = () => redis.ExecuteAsync<string>("SET", "orders:42", () => throw new TimeoutException("Redis timed out"));
         await timeoutAct.Should().ThrowAsync<TimeoutException>();
 
-        await engine.FlushAsync(TimeSpan.FromSeconds(2), ct);
-        await Task.Delay(100, ct);
+        await engine.FlushAsync(TimeSpan.FromSeconds(10), ct);
 
         var traces = await engine.Storage.GetTracesAsync(20, cancellationToken: ct);
         traces.Should().Contain(t => t.RedisDetails != null && t.RedisDetails.Command == "GET" && t.RedisDetails.IsSuccess && t.DurationMs >= 10);
@@ -136,8 +134,7 @@ public class IntegrationsTests : IDisposable
         {
         }
 
-        await engine.FlushAsync(TimeSpan.FromSeconds(2), ct);
-        await Task.Delay(100, ct);
+        await engine.FlushAsync(TimeSpan.FromSeconds(10), ct);
 
         var traces = await engine.Storage.GetTracesAsync(20, cancellationToken: ct);
         traces.Should().ContainSingle(t => t.OperationName == "ChargeCard" && t.Category == "ExternalPaymentSdk");

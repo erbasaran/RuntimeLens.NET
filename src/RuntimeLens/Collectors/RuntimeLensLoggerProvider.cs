@@ -49,6 +49,7 @@ public sealed class RuntimeLensLogger : ILogger
 
     public bool IsEnabled(LogLevel logLevel) =>
         logLevel != LogLevel.None &&
+        (_engine is not RuntimeLensEngine core || (core.Options.EnableLogging && MapSeverity(logLevel) >= core.Options.MinimumLogSeverity)) &&
         !RuntimeLensActivityContext.IsLoggingSuppressed &&
         !_categoryName.StartsWith("RuntimeLens.", StringComparison.OrdinalIgnoreCase);
 
@@ -90,10 +91,10 @@ public sealed class RuntimeLensLogger : ILogger
             var activity = Activity.Current;
             var traceId = !string.IsNullOrEmpty(activeScope?.TraceId)
                 ? activeScope!.TraceId
-                : (activity != null && activity.IdFormat == ActivityIdFormat.W3C ? activity.TraceId.ToString() : string.Empty);
+                : (activity != null && activity.IdFormat == ActivityIdFormat.W3C ? ActivityMarkers.GetTraceId(activity) : string.Empty);
             var spanId = !string.IsNullOrEmpty(activeScope?.SpanId)
                 ? activeScope!.SpanId
-                : (activity != null && activity.IdFormat == ActivityIdFormat.W3C ? activity.SpanId.ToString() : string.Empty);
+                : (activity != null && activity.IdFormat == ActivityIdFormat.W3C ? ActivityMarkers.GetSpanId(activity) : string.Empty);
 
             var record = new LogRecord
             {
@@ -110,7 +111,8 @@ public sealed class RuntimeLensLogger : ILogger
 
             _engine.RecordLog(record);
 
-            if (exception is not null)
+            // Handled exceptions logged as warnings must not turn a successful request into a failed one.
+            if (exception is not null && logLevel >= LogLevel.Error)
             {
                 _engine.TrackException(exception);
             }

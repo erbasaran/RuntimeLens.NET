@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>net8.0;net9.0;net10.0;net11.0</TargetFrameworks>
+    <RootNamespace>RuntimeLens.Storage.Oracle</RootNamespace>
+    <AssemblyName>RuntimeLens.Storage.Oracle</AssemblyName>
+    <Description>Oracle Database storage for RuntimeLens. Persists traces, logs, metrics, alerts, dashboards, and pre-aggregated rollups in a database shared by all application instances.</Description>
+    <PackageTags>diagnostics;observability;apm;storage;oracle;telemetry;runtimelens</PackageTags>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\RuntimeLens\RuntimeLens.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" />
+    <PackageReference Include="Microsoft.Extensions.Options" />
+    <PackageReference Include="Oracle.ManagedDataAccess.Core" />
+    <PackageReference Include="Microsoft.Bcl.Cryptography" />
+  </ItemGroup>
+
+</Project>

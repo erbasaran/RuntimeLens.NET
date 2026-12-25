@@ -5,11 +5,21 @@ namespace RuntimeLens.Abstractions.Models;
 /// </summary>
 public sealed class MetricPoint
 {
-    public string Id { get; set; } = Guid.NewGuid().ToString("N");
+    public string Id { get; set; } = TelemetryId.New();
     public DateTime TimestampUtc { get; set; } = DateTime.UtcNow;
     public string Name { get; set; } = string.Empty;
     public MetricType Type { get; set; } = MetricType.Gauge;
     public double Value { get; set; }
+
+    /// <summary>Number of recorded values represented by this point. Only set for histograms, where <see cref="Value"/> is the mean.</summary>
+    public long? Count { get; set; }
+
+    /// <summary>Largest recorded value represented by this point. Only set for histograms.</summary>
+    public double? Max { get; set; }
+
+    /// <summary>95th percentile of the values represented by this point. Only set for histograms.</summary>
+    public double? P95 { get; set; }
+
     public string Unit { get; set; } = string.Empty;
     public string ServiceName { get; set; } = string.Empty;
     public string Environment { get; set; } = string.Empty;
@@ -28,6 +38,12 @@ public sealed class MetricQueryOptions
     public string ServiceName { get; set; } = string.Empty;
     public string Environment { get; set; } = string.Empty;
     public string InstanceId { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Restricts the result to these services. Empty means no service is allowed, <c>null</c> means no restriction.
+    /// </summary>
+    public IReadOnlyCollection<string>? AllowedServices { get; set; }
+
     public int Limit { get; set; } = 500;
 }
 
@@ -36,7 +52,7 @@ public sealed class MetricQueryOptions
 /// </summary>
 public sealed class RuntimeMetricsSnapshot
 {
-    public string Id { get; set; } = Guid.NewGuid().ToString("N");
+    public string Id { get; set; } = TelemetryId.New();
     public DateTime TimestampUtc { get; set; } = DateTime.UtcNow;
     public string ServiceName { get; set; } = string.Empty;
     public string Environment { get; set; } = string.Empty;
@@ -74,6 +90,9 @@ public sealed class PipelineStats
     public long DroppedCount { get; set; }
     public long FailedCount { get; set; }
     public long BatchesFlushed { get; set; }
+
+    /// <summary>Time of the last successful write, or null if nothing has been written yet.</summary>
+    public DateTime? LastFlushUtc { get; set; }
     public int CurrentQueueDepth { get; set; }
     public int QueueCapacity { get; set; }
 }

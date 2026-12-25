@@ -9,7 +9,8 @@ However, if you run multiple .NET services and want a single lightweight place t
 | Scenario | Recommendation |
 |---|---|
 | Single ASP.NET Core app or worker | Use RuntimeLens **in-process** (no collector needed). |
-| Small-to-medium internal fleet (2–20 services, on-prem / air-gapped / intranet) | **RuntimeLens Central Collector** (`MapRuntimeLensIngestion` + daily-partitioned SQLite WAL + retention/disk budget). Zero extra infrastructure. |
+| Small-to-medium internal fleet (2–20 services, on-prem / air-gapped / intranet) | **RuntimeLens Central Collector** with SQLite. Zero extra infrastructure. |
+| Several collector instances, or telemetry in an existing database server | **RuntimeLens Central Collector** with `RuntimeLens.Storage.PostgreSql`, `.SqlServer`, or `.Oracle`. |
 | Multi-terabyte cluster-wide log aggregation, full-text search, or SIEM compliance | Keep RuntimeLens in-process for local/dev diagnostics and use **`RuntimeLens.OpenTelemetry`** to export via OTLP to Seq, Elasticsearch, OpenSearch, Loki, or Grafana Tempo. |
 
 ---
@@ -19,17 +20,20 @@ However, if you run multiple .NET services and want a single lightweight place t
 Launch a ready-to-run standalone RuntimeLens Central Collector container backed by persistent SQLite WAL storage — complete with embedded Dashboard, interactive Login + ALTCHA security check, Root Admin, service-scoped users, self-service Profile, Audit Log, multi-channel Alert Notifications, and `/runtimelens/ingest`:
 
 ```bash
-cp .env.example .env          # Set your admin password, session key, and ingest API key
+cp .env.example .env          # Set RUNTIMELENS_ADMIN_PASSWORD and RUNTIMELENS_INGEST_API_KEY
 docker compose up -d --build  # Starts persistent collector on http://localhost:5080
 ```
 
+The collector does not start without these two values, or with well-known ones such as `changeme`. The log names the setting to correct. The image is built and runs with .NET 11; services that send telemetry can use any supported version.
+
 - **Dashboard**: `http://localhost:5080/runtimelens`
 - **Ingestion endpoint**: `POST http://localhost:5080/runtimelens/ingest` (`X-RuntimeLens-ApiKey: <your-key>`)
-- **Health probe**: `GET http://localhost:5080/healthz`
-- **Persistent storage**: Docker volume `runtimelens_data` mounted to `/data` (persists daily SQLite shards, hourly rollups, users, service permissions, audit log, dashboards, and notification channels across restarts).
+- **Health probe**: `GET http://localhost:5080/healthz`. The answer is `200` with `"status": "healthy"`, or `"degraded"` while telemetry cannot be stored, for example because the disk is full.
+- **Persistent storage**: Docker volume `runtimelens_data` mounted to `/data` (keeps telemetry, users, service permissions, audit log, dashboards, notification channels, and the keys of the session cookies across restarts and updates).
+- **Dashboard languages**: `RUNTIMELENS_LANGUAGES=tr,en` in `.env`. A single language hides the menu; all are offered by default.
 - **Host source**: [samples/CentralCollector/Program.cs](../samples/CentralCollector/Program.cs), [Dockerfile](../Dockerfile), [docker-compose.yml](../docker-compose.yml).
 
-> For production networks, place a TLS reverse proxy (Nginx, Traefik, or Caddy) in front of the container; `ForwardedHeaders` (`X-Forwarded-For`, `X-Forwarded-Proto`) is already enabled.
+> For production networks, place a TLS reverse proxy (Nginx, Traefik, or Caddy) in front of the container and set `RUNTIMELENS_TRUSTED_PROXIES` to its address or network, for example `172.16.0.0/12`. The headers `X-Forwarded-For` and `X-Forwarded-Proto` of any other sender are ignored. Otherwise all users would share the sign-in rate limit of the proxy, or anyone could avoid it with an invented address.
 
 ---
 
@@ -115,54 +119,60 @@ app.Run();
 - Validates `Content-Length <= MaxPayloadBytes` (`413 Payload Too Large` if exceeded).
 - Verifies the API key header using SHA-256 constant-time comparison (`401 Unauthorized` on mismatch).
 - Passes cleanly through dashboard authentication middleware so client services authenticate solely with `X-RuntimeLens-ApiKey` (or `ingest.AuthorizationPolicy`).
-- Deserializes `TelemetryIngestBatch` using source-generated `System.Text.Json` (`400 Bad Request` on invalid JSON).
+- Deserializes `TelemetryIngestBatch` using source-generated `System.Text.Json` (`400 Bad Request` on invalid JSON). Kinds, severities, and metric types may be numbers or names, such as `"kind": "Server"`.
 - Stamps batch-level `ServiceName`, `Environment`, and `InstanceId` onto items that do not specify their own.
 - Runs `SensitiveDataMasker` over ingested traces and logs before writing them asynchronously into storage.
-- Returns `202 Accepted` immediately once enqueued into the bounded pipeline.
+- Returns `202 Accepted` once the batch is in the bounded pipeline. If the queue is full, the request waits up to 5 seconds for room and is then answered with `503` and `Retry-After`, so senders repeat it and nothing is lost.
+- Accepts bodies compressed with `Content-Encoding: gzip`. `MaxPayloadBytes` also limits the decompressed size.
 
 ---
 
-## 2. Forward Logs & Telemetry from Client Services
+## 2. Connect the Services
 
-Client applications only need `RuntimeLens.Abstractions` (`netstandard2.0`, `net8.0`, `net9.0`, `net10.0`) to construct a `TelemetryIngestBatch` and POST it over HTTPS using `HttpClient`.
+One line in each service is enough. `SendToCollector` works with every package that records telemetry, from ASP.NET Core to worker services:
 
-> RuntimeLens does not impose a mandatory background shipping agent. Forward batches from an `ILoggerProvider`, a background worker, or an `IPlugin` implementation so you retain full control over batching, retries, and backpressure.
+```csharp
+builder.Services.AddRuntimeLens(options =>
+{
+    options.ServiceName = "OrdersApi";
+    options.SendToCollector("https://observability.internal/runtimelens/ingest", builder.Configuration["RuntimeLens:IngestApiKey"]!);
+});
+```
 
-### Example: Forwarding Structured Logs in Batches
+Traces that pass through several services are joined automatically: the collector shows them as one trace and draws the connections between the services on the **Topology** map.
+
+### What Happens When the Collector Is Slow or Unavailable
+
+| Situation | Behavior |
+|---|---|
+| Collector stopped, restarting, or overloaded | The service keeps its telemetry in memory and repeats the delivery with increasing pauses of up to 15 seconds. Requests of the service are not affected. |
+| Outage longer than the buffer | The oldest batches are dropped first. The buffer holds `Collector.MaxQueuedBatches` × `Pipeline.BatchSize` items (200 × 128 = 25,600 by default). |
+| All services deliver their backlog at once | The collector answers with `503` and `Retry-After` when its queue is full instead of discarding telemetry. The services try again. |
+| Delivery repeated after a lost response | Records are stored under their own id, so nothing is counted twice in the trace and log lists. |
+
+### Other Senders
+
+Anything that can send JSON can post a `TelemetryIngestBatch` (from `RuntimeLens.Abstractions`, `netstandard2.0` or later). Use this for applications that do not run RuntimeLens itself:
 
 ```csharp
 using System.Net.Http.Json;
 using RuntimeLens.Abstractions.Models;
 
-public sealed class RuntimeLensBatchForwarder(HttpClient httpClient, string apiKey)
+var batch = new TelemetryIngestBatch
 {
-    public async Task SendLogsAsync(
-        string serviceName,
-        string environment,
-        IEnumerable<LogRecord> logs,
-        CancellationToken cancellationToken = default)
-    {
-        var batch = new TelemetryIngestBatch
-        {
-            ServiceName = serviceName,
-            Environment = environment,
-            InstanceId = Environment.MachineName,
-            Logs = logs.ToList()
-        };
+    ServiceName = "NightlyImport",
+    Environment = "Production",
+    InstanceId = Environment.MachineName,
+    Logs = { new LogRecord { Severity = LogSeverity.Information, Category = "Import", Message = "Imported 1,240 rows" } }
+};
 
-        using var request = new HttpRequestMessage(HttpMethod.Post, "/runtimelens/ingest")
-        {
-            Content = JsonContent.Create(batch)
-        };
-        request.Headers.Add("X-RuntimeLens-ApiKey", apiKey);
-
-        using var response = await httpClient.SendAsync(request, cancellationToken);
-        response.EnsureSuccessStatusCode(); // 202 Accepted
-    }
-}
+using var request = new HttpRequestMessage(HttpMethod.Post, "https://observability.internal/runtimelens/ingest") { Content = JsonContent.Create(batch) };
+request.Headers.Add("X-RuntimeLens-ApiKey", apiKey);
+using var response = await httpClient.SendAsync(request);
+response.EnsureSuccessStatusCode(); // 202 Accepted
 ```
 
-You can populate `batch.Traces`, `batch.Logs`, `batch.Metrics`, and `batch.RuntimeSnapshots` in the same request.
+`Traces`, `Metrics`, and `RuntimeSnapshots` can be part of the same batch. Bodies may be compressed with `Content-Encoding: gzip`.
 
 ---
 
@@ -171,7 +181,7 @@ You can populate `batch.Traces`, `batch.Logs`, `batch.Metrics`, and `batch.Runti
 Once multiple services report to the collector host:
 
 1. Open `/runtimelens` and sign in as the Root Admin.
-2. Use the top **Global Filter Bar** to filter by **Service**, **Environment**, or **Instance**, or view all services together.
+2. Open **Topology** to see all services with their databases, caches, and queues, including traffic, latency, and error rate of each connection. Use the filter bar at the top to focus on a **Service**, **Environment**, or **Instance**.
 3. Under **Users & Audit**, create accounts for individual teams (`Viewer` / `Operator` / `Admin`) and restrict each user either to **All Services** or to **Selected Services** (e.g., `OrdersApi`, `InventoryApi`) — enforced strictly server-side across every API and export.
 4. Under **Alerts → Notification Channels**, add service-filtered Email, Webhook (Slack / MS Teams Workflows / Discord), or Telegram alert channels with manageable repeat cooldowns.
 5. In **Log Explorer**, click any `TraceId` badge to inspect the correlated distributed trace waterfall and call tree.
@@ -181,6 +191,10 @@ Once multiple services report to the collector host:
 ## 4. Production Security & Sizing Checklist
 
 - **Always use HTTPS** between client services and the collector host so API keys and telemetry payloads remain encrypted in transit.
-- **Load secrets from environment variables or a secret store**, never hardcode `ApiKey`, `Password`, or `SessionSigningKey` in source control.
+- **Load secrets from environment variables or a secret store**, never hardcode `ApiKey`, `Password`, or `SessionSigningKey` in source control. A `SessionSigningKey` needs at least 32 random characters: whoever knows it can sign in as any user.
+- **Name your reverse proxy** in `RUNTIMELENS_TRUSTED_PROXIES`, so that rate limits and the audit log see the addresses of the clients.
+- **Monitor `/healthz`** and alert on `"degraded"`. It stays at `200`, because restarting the container would discard the telemetry that waits in memory.
+- **Keep users signed in after updates**: the container stores its session keys next to the telemetry in `/data/keys`. With several collector instances, set the same `SessionSigningKey` for all of them.
 - **Keep SQLite on local SSD storage**: Avoid placing `.db` / `-wal` shards on network shares (SMB/NFS), where SQLite WAL locking is unreliable.
-- **Configure time & disk caps**: Use `options.Retention.KeepForDays(...).MaxDiskSizeGb(...)` (or `options.UseHighVolumePreset(365, 50)`); daily shards drop in O(1) time once expired or above budget with zero `VACUUM` stalls.
+- **Configure time & disk caps**: Use `options.Retention.KeepForDays(...).MaxDiskSizeGb(...)` (or `options.UseHighVolumePreset(365, 50)`); expired days are removed by deleting a file.
+- **Check the capacity**: [Benchmarks](BENCHMARKS.md) shows how much telemetry one SQLite collector stores per second.

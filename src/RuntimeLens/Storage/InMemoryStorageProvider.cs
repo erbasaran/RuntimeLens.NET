@@ -1,6 +1,8 @@
 using System.Collections.Concurrent;
 using RuntimeLens.Abstractions;
 using RuntimeLens.Abstractions.Models;
+using RuntimeLens.Analysis;
+using RuntimeLens.Analytics;
 using RuntimeLens.Options;
 using RuntimeLens.Utils;
 
@@ -10,7 +12,7 @@ namespace RuntimeLens.Storage;
 /// High-performance bounded in-memory ring-buffer store supporting traces, structured logs,
 /// custom metrics, runtime snapshots, alert history, and custom dashboard definitions.
 /// </summary>
-public sealed class InMemoryStorageProvider : IRuntimeLensStore, INotificationConfigStore
+public sealed class InMemoryStorageProvider : IRuntimeLensStore, INotificationConfigStore, ISpanRollupStore, IServiceLinkStore, IMetricNameStore
 {
     private readonly ConcurrentQueue<TraceSnapshot> _snapshots = new();
     private readonly ConcurrentDictionary<string, TraceSnapshot> _index = new(StringComparer.OrdinalIgnoreCase);
@@ -19,6 +21,7 @@ public sealed class InMemoryStorageProvider : IRuntimeLensStore, INotificationCo
     private readonly ConcurrentQueue<RuntimeMetricsSnapshot> _runtimeSnapshots = new();
     private readonly ConcurrentQueue<DiagnosticAlert> _alerts = new();
     private readonly ConcurrentDictionary<string, DashboardDefinition> _dashboards = new(StringComparer.OrdinalIgnoreCase);
+    private readonly InMemoryRollupStore _rollups = new();
     private volatile AlertNotificationSettings? _notificationSettings;
 
     private readonly int _maxTraces;
@@ -45,7 +48,7 @@ public sealed class InMemoryStorageProvider : IRuntimeLensStore, INotificationCo
 
     public ValueTask StoreAsync(TraceSnapshot snapshot, CancellationToken cancellationToken = default)
     {
-        EnqueueTrace(snapshot);
+        Add(snapshot);
         return default;
     }
 
@@ -54,22 +57,27 @@ public sealed class InMemoryStorageProvider : IRuntimeLensStore, INotificationCo
         if (snapshots is null) return default;
         for (var i = 0; i < snapshots.Count; i++)
         {
-            EnqueueTrace(snapshots[i]);
+            Add(snapshots[i]);
         }
         return default;
     }
 
-    private void EnqueueTrace(TraceSnapshot snapshot)
+    /// <summary>Adds a span and returns false when it is invalid or already stored, for example because a sender repeated its batch.</summary>
+    internal bool Add(TraceSnapshot snapshot)
     {
-        if (snapshot is null || string.IsNullOrEmpty(snapshot.TraceId))
-            return;
+        if (!TelemetryNormalizer.TryPrepareForStorage(snapshot))
+            return false;
 
-        if (NoiseFilter.IsNoisePath(snapshot.OperationName))
-            return;
-
-        _snapshots.Enqueue(snapshot);
         var key = !string.IsNullOrEmpty(snapshot.SpanId) ? snapshot.SpanId : snapshot.TraceId;
-        _index[key] = snapshot;
+        if (!_index.TryAdd(key, snapshot))
+        {
+            if (_index.TryGetValue(key, out var existing) && existing.TraceId.Equals(snapshot.TraceId, StringComparison.OrdinalIgnoreCase))
+                return false;
+            _index[key] = snapshot;
+        }
+
+        _rollups.Add(snapshot);
+        _snapshots.Enqueue(snapshot);
 
         while (_snapshots.Count > _maxTraces && _snapshots.TryDequeue(out var evicted))
         {
@@ -79,6 +87,7 @@ public sealed class InMemoryStorageProvider : IRuntimeLensStore, INotificationCo
                 _index.TryRemove(evictedKey, out _);
             }
         }
+        return true;
     }
 
     public ValueTask<IReadOnlyList<TraceSnapshot>> GetTracesAsync(int limit = 100, int offset = 0, CancellationToken cancellationToken = default)
@@ -102,12 +111,28 @@ public sealed class InMemoryStorageProvider : IRuntimeLensStore, INotificationCo
         if (_index.TryGetValue(traceId, out var snapshot))
             return new ValueTask<TraceSnapshot?>(snapshot);
 
-        var match = _snapshots.FirstOrDefault(s =>
-            s.TraceId.Equals(traceId, StringComparison.OrdinalIgnoreCase) && string.IsNullOrEmpty(s.ParentSpanId))
-            ?? _snapshots.FirstOrDefault(s => s.TraceId.Equals(traceId, StringComparison.OrdinalIgnoreCase));
+        // Prefer the origin of the trace, then the earliest entry point, then any span.
+        TraceSnapshot? best = null;
+        foreach (var candidate in _snapshots)
+        {
+            if (candidate.TraceId.Equals(traceId, StringComparison.OrdinalIgnoreCase) && (best is null || TraceRank(candidate) < TraceRank(best) ||
+                (TraceRank(candidate) == TraceRank(best) && candidate.StartTimestampUtc < best.StartTimestampUtc)))
+            {
+                best = candidate;
+            }
+        }
 
-        return new ValueTask<TraceSnapshot?>(match);
+        return new ValueTask<TraceSnapshot?>(best);
     }
+
+    private static int TraceRank(TraceSnapshot span)
+        => !span.IsEntrySpan() ? 2 : string.IsNullOrEmpty(span.ParentSpanId) ? 0 : 1;
+
+    public ValueTask<IReadOnlyList<SpanRollup>> QuerySpanRollupsAsync(SpanRollupQuery query, CancellationToken cancellationToken = default)
+        => new(_rollups.Query(query, DateTime.UtcNow));
+
+    public ValueTask<IReadOnlyList<ServiceLink>> GetServiceLinksAsync(DateTime fromUtc, DateTime toUtc, CancellationToken cancellationToken = default)
+        => new(ServiceLinkResolver.Resolve(_snapshots.Where(s => s.StartTimestampUtc >= fromUtc && s.StartTimestampUtc <= toUtc)));
 
     public ValueTask<IReadOnlyList<TraceSnapshot>> GetTraceSpansAsync(string traceId, CancellationToken cancellationToken = default)
     {
@@ -205,21 +230,27 @@ public sealed class InMemoryStorageProvider : IRuntimeLensStore, INotificationCo
             q = q.Where(m => m.Environment.Equals(queryOptions.Environment.Trim(), StringComparison.OrdinalIgnoreCase));
         if (!string.IsNullOrWhiteSpace(queryOptions.InstanceId))
             q = q.Where(m => m.InstanceId.Equals(queryOptions.InstanceId.Trim(), StringComparison.OrdinalIgnoreCase));
+        if (queryOptions.AllowedServices != null)
+            q = q.Where(m => RollupFilter.IsAllowed(m.ServiceName, queryOptions.AllowedServices));
 
         var limit = Math.Max(1, Math.Min(5000, queryOptions.Limit));
         var result = q.OrderByDescending(m => m.TimestampUtc).Take(limit).OrderBy(m => m.TimestampUtc).ToList();
         return new ValueTask<IReadOnlyList<MetricPoint>>(result);
     }
 
-    public ValueTask<IReadOnlyList<string>> GetMetricNamesAsync(CancellationToken cancellationToken = default)
+    public ValueTask<IReadOnlyList<string>> GetMetricNamesAsync(CancellationToken cancellationToken = default) => new(GetMetricNames(_metrics));
+
+    ValueTask<IReadOnlyList<string>> IMetricNameStore.GetMetricNamesAsync(IReadOnlyCollection<string> serviceNames, CancellationToken cancellationToken)
     {
-        var names = _metrics
-            .Select(m => m.Name)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
-            .ToList();
-        return new ValueTask<IReadOnlyList<string>>(names);
+        var services = new HashSet<string>(serviceNames, StringComparer.OrdinalIgnoreCase);
+        return new(GetMetricNames(_metrics.Where(m => services.Contains(m.ServiceName))));
     }
+
+    private static List<string> GetMetricNames(IEnumerable<MetricPoint> metrics) => metrics
+        .Select(m => m.Name)
+        .Distinct(StringComparer.OrdinalIgnoreCase)
+        .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
+        .ToList();
 
     public ValueTask StoreRuntimeSnapshotsBatchAsync(IReadOnlyList<RuntimeMetricsSnapshot> snapshots, CancellationToken cancellationToken = default)
     {
@@ -251,13 +282,36 @@ public sealed class InMemoryStorageProvider : IRuntimeLensStore, INotificationCo
         if (!string.IsNullOrWhiteSpace(environment)) q = q.Where(r => r.Environment.Equals(environment, StringComparison.OrdinalIgnoreCase));
         if (!string.IsNullOrWhiteSpace(instanceId)) q = q.Where(r => r.InstanceId.Equals(instanceId, StringComparison.OrdinalIgnoreCase));
 
-        var result = q.OrderByDescending(r => r.TimestampUtc).Take(Math.Max(1, Math.Min(2000, limit))).OrderBy(r => r.TimestampUtc).ToList();
+        var take = Math.Max(1, Math.Min(2000, limit));
+        var result = q.OrderByDescending(r => r.TimestampUtc).ToList();
+        if (fromUtc.HasValue && result.Count > take)
+        {
+            // Cover the complete requested range by sampling evenly instead of returning only its newest part. Each instance is sampled
+            // on its own: with a common pattern, instances that report in turns could be left out completely.
+            var stride = (int)Math.Ceiling((double)result.Count / take);
+            result = result
+                .GroupBy(r => (r.ServiceName, r.Environment, r.InstanceId))
+                .SelectMany(g => g.Where((_, position) => position % stride == 0))
+                .OrderByDescending(r => r.TimestampUtc)
+                .ToList();
+        }
+        else if (result.Count > take)
+        {
+            result.RemoveRange(take, result.Count - take);
+        }
+        result.Reverse();
         return new ValueTask<IReadOnlyList<RuntimeMetricsSnapshot>>(result);
     }
 
     public ValueTask StoreAlertAsync(DiagnosticAlert alert, CancellationToken cancellationToken = default)
     {
         if (alert is null) return default;
+        if (_alerts.FirstOrDefault(a => a.Id == alert.Id) is { } existing)
+        {
+            if (!ReferenceEquals(existing, alert)) alert.CopyTo(existing);
+            return default;
+        }
+
         _alerts.Enqueue(alert);
         while (_alerts.Count > _maxAlerts && _alerts.TryDequeue(out _)) { }
         return default;
@@ -283,15 +337,7 @@ public sealed class InMemoryStorageProvider : IRuntimeLensStore, INotificationCo
     public ValueTask<IReadOnlyList<DiagnosticAlert>> QueryAlertsAsync(AlertQueryOptions queryOptions, CancellationToken cancellationToken = default)
     {
         queryOptions ??= new AlertQueryOptions();
-        IEnumerable<DiagnosticAlert> q = _alerts;
-        if (queryOptions.State.HasValue) q = q.Where(a => a.State == queryOptions.State.Value);
-        if (queryOptions.Severity.HasValue) q = q.Where(a => a.Severity == queryOptions.Severity.Value);
-        if (!string.IsNullOrWhiteSpace(queryOptions.RuleId)) q = q.Where(a => a.RuleId.Equals(queryOptions.RuleId, StringComparison.OrdinalIgnoreCase));
-        if (!string.IsNullOrWhiteSpace(queryOptions.ServiceName)) q = q.Where(a => a.ServiceName.Equals(queryOptions.ServiceName, StringComparison.OrdinalIgnoreCase));
-        if (queryOptions.FromUtc.HasValue) q = q.Where(a => a.TimestampUtc >= queryOptions.FromUtc.Value);
-        if (queryOptions.ToUtc.HasValue) q = q.Where(a => a.TimestampUtc <= queryOptions.ToUtc.Value);
-
-        var result = q.OrderByDescending(a => a.TimestampUtc).Take(Math.Max(1, queryOptions.Limit)).ToList();
+        var result = _alerts.Where(a => TraceQueryEngine.MatchesAlert(a, queryOptions)).OrderByDescending(a => a.TimestampUtc).Take(Math.Max(1, queryOptions.Limit)).ToList();
         return new ValueTask<IReadOnlyList<DiagnosticAlert>>(result);
     }
 
@@ -328,10 +374,11 @@ public sealed class InMemoryStorageProvider : IRuntimeLensStore, INotificationCo
 
     public ValueTask PurgeExpiredAsync(RetentionPolicy policy, CancellationToken cancellationToken = default)
     {
-        if (policy is null || !policy.EnforceTimeRetention) return default;
         var now = DateTime.UtcNow;
+        _rollups.Trim(now);
+        if (policy is null || !policy.EnforceTimeRetention) return default;
 
-        var traceCutoff = now - policy.Traces;
+        var traceCutoff = RetentionWindow.GetCutoff(now, policy.Traces);
         while (_snapshots.TryPeek(out var oldestTrace) && oldestTrace.StartTimestampUtc < traceCutoff)
         {
             if (_snapshots.TryDequeue(out var evicted))
@@ -341,25 +388,25 @@ public sealed class InMemoryStorageProvider : IRuntimeLensStore, INotificationCo
             }
         }
 
-        var logCutoff = now - policy.Logs;
+        var logCutoff = RetentionWindow.GetCutoff(now, policy.Logs);
         while (_logs.TryPeek(out var oldestLog) && oldestLog.TimestampUtc < logCutoff)
         {
             _logs.TryDequeue(out _);
         }
 
-        var metricCutoff = now - policy.Metrics;
+        var metricCutoff = RetentionWindow.GetCutoff(now, policy.Metrics);
         while (_metrics.TryPeek(out var oldestMetric) && oldestMetric.TimestampUtc < metricCutoff)
         {
             _metrics.TryDequeue(out _);
         }
 
-        var rtCutoff = now - policy.RuntimeSnapshots;
+        var rtCutoff = RetentionWindow.GetCutoff(now, policy.RuntimeSnapshots);
         while (_runtimeSnapshots.TryPeek(out var oldestRt) && oldestRt.TimestampUtc < rtCutoff)
         {
             _runtimeSnapshots.TryDequeue(out _);
         }
 
-        var alertCutoff = now - policy.Alerts;
+        var alertCutoff = RetentionWindow.GetCutoff(now, policy.Alerts);
         while (_alerts.TryPeek(out var oldestAlert) && oldestAlert.TimestampUtc < alertCutoff)
         {
             _alerts.TryDequeue(out _);
@@ -408,6 +455,7 @@ public sealed class InMemoryStorageProvider : IRuntimeLensStore, INotificationCo
     {
         while (_snapshots.TryDequeue(out _)) { }
         _index.Clear();
+        _rollups.Clear();
         while (_logs.TryDequeue(out _)) { }
         while (_metrics.TryDequeue(out _)) { }
         while (_runtimeSnapshots.TryDequeue(out _)) { }

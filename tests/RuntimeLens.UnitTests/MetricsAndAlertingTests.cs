@@ -107,7 +107,7 @@ public class MetricsAndAlertingTests
         recovered.Should().ContainSingle(a => a.RuleId == "CUSTOM_CPU_TEST" && a.State == AlertState.Resolved);
 
         // Allow async notification dispatch to complete without throwing from ThrowingNotificationProvider
-        await Task.Delay(100, ct);
+        for (var i = 0; i < 200 && notifier.Received.Count == 0; i++) await Task.Delay(25, ct);
         notifier.Received.Should().NotBeEmpty();
     }
 

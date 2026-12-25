@@ -1,407 +1,297 @@
-import React, { useEffect, useRef, useState } from 'react';
-import {
-  ChevronDown,
-  ChevronLeft,
-  ChevronRight,
-  Download,
-  FileText,
-  Pause,
-  Radio,
-} from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { AlertCircle, ChevronDown, Download, FileText, GitBranch, Pause, Radio } from 'lucide-react';
 import type { GlobalFilterState, LogRecord, PagedResult } from '../types';
-import { apiGet, apiUrl, formatApiError, formatTimestamp, globalFilterParams, hasRolePermission, isAbortError, reportConnectionState } from '../lib/api';
+import { CodeBlock, ExceptionBlock } from '../components/SpanDetails';
+import { EmptyState, ErrorState, Fact, FilterChip, LoadingState, Pagination, RemovableChip, SearchInput, SeverityBadge } from '../components/UiPrimitives';
+import { apiUrl } from '../lib/api';
+import { hasRolePermission } from '../lib/config';
+import { connection } from '../lib/connection';
+import { formatNumber, formatTimestamp, includesText, splitTimestamp, text } from '../lib/format';
 import { usePrefs } from '../lib/i18n';
-import { Badge, EmptyState, ErrorState, LoadingState, SearchInput, severityTone } from '../components/UiPrimitives';
-import { SelectDropdown } from '../components/SelectDropdown';
+import { getSeverityLabel, normalizeSeverity, SEVERITIES } from '../lib/telemetry';
+import { globalFilterParams } from '../lib/timeRange';
+import { useDebounced, useQuery } from '../lib/useQuery';
+import type { ViewProps } from './viewProps';
 
-interface LogsViewProps {
-  filters: GlobalFilterState;
-  refreshTick: number;
-  onInspectTrace: (traceId: string) => void;
-}
+const MAX_LIVE_LOGS = 500;
+const LIVE_FLUSH_MS = 250;
+const STREAM_RETRY_MS = 3000;
 
-const SEVERITIES = ['', 'Trace', 'Debug', 'Information', 'Warning', 'Error', 'Critical'];
+const ACCENTS: Record<string, string> = {
+  Critical: 'border-s-crit',
+  Error: 'border-s-crit',
+  Warning: 'border-s-warn',
+  Information: 'border-s-brand',
+};
 
-function severityAccentBorder(sev: string): string {
-  const s = (sev || '').toLowerCase();
-  if (s === 'critical' || s === 'error') return 'border-s-2 border-s-rose-500';
-  if (s === 'warning') return 'border-s-2 border-s-amber-500';
-  if (s === 'information') return 'border-s-2 border-s-blue-500';
-  return 'border-s-2 border-s-slate-500/40';
-}
-
-export const LogsView: React.FC<LogsViewProps> = ({ filters, refreshTick, onInspectTrace }) => {
-  const { t, dir } = usePrefs();
-  const [query, setQuery] = useState('');
-  const [debouncedQuery, setDebouncedQuery] = useState('');
-  const [severity, setSeverity] = useState('');
-  const [onlyErrors, setOnlyErrors] = useState(false);
-  const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(50);
-  const [data, setData] = useState<PagedResult<LogRecord> | null>(null);
-  const [liveMode, setLiveMode] = useState(false);
-  const [liveLogs, setLiveLogs] = useState<LogRecord[]>([]);
-  const [expandedId, setExpandedId] = useState<string | null>(null);
-  const sseRef = useRef<EventSource | null>(null);
+/** Follows the log stream. New entries are collected and shown together, so a burst does not block the page. */
+function useLogStream(isEnabled: boolean) {
+  const [logs, setLogs] = useState<LogRecord[]>([]);
+  const [isOpen, setIsOpen] = useState(false);
 
   useEffect(() => {
-    const id = setTimeout(() => {
-      setDebouncedQuery(query);
-      setPage(1);
-    }, 220);
-    return () => clearTimeout(id);
-  }, [query]);
+    if (!isEnabled) return;
+    let source: EventSource | null = null;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    let buffer: LogRecord[] = [];
 
-  // Paginated historical query
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [retrySeq, setRetrySeq] = useState(0);
-
-  useEffect(() => {
-    if (liveMode) return;
-    const ctrl = new AbortController();
-    setLoading((prev) => prev || !data);
-    apiGet<PagedResult<LogRecord>>(
-      '/api/logs',
-      {
-        ...globalFilterParams(filters),
-        query: debouncedQuery,
-        severity: severity || undefined,
-        onlyErrors: onlyErrors || undefined,
-        page,
-        pageSize,
-      },
-      ctrl.signal
-    )
-      .then((res) => {
-        setData(res);
-        setError(null);
-      })
-      .catch((err) => {
-        if (!ctrl.signal.aborted && !isAbortError(err)) {
-          setError(formatApiError(err, 'Failed to load logs'));
+    const close = () => {
+      clearTimeout(retry);
+      source?.close();
+      source = null;
+      setIsOpen(false);
+    };
+    const open = () => {
+      close();
+      if (document.visibilityState === 'hidden') return;
+      const current = new EventSource(apiUrl('/api/logs/stream'), { withCredentials: true });
+      source = current;
+      const onAlive = () => {
+        setIsOpen(true);
+        connection.reportContact();
+      };
+      current.addEventListener('ready', onAlive);
+      current.addEventListener('ping', onAlive);
+      current.onmessage = (event: MessageEvent<string>) => {
+        try {
+          buffer.push(JSON.parse(event.data) as LogRecord);
+        } catch {
+          // A damaged entry must not end the stream.
         }
-      })
-      .finally(() => {
-        if (!ctrl.signal.aborted) setLoading(false);
-      });
-    return () => ctrl.abort();
-  }, [filters, debouncedQuery, severity, onlyErrors, page, pageSize, refreshTick, liveMode, retrySeq]);
-
-  // SSE live log stream (passes same-origin credentials for Basic Auth)
-  useEffect(() => {
-    if (!liveMode) {
-      sseRef.current?.close();
-      sseRef.current = null;
-      return;
-    }
-
-    setError(null);
-    const es = new EventSource(apiUrl('/api/logs/stream'), { withCredentials: true });
-    sseRef.current = es;
-    es.onopen = () => {
-      reportConnectionState('connected');
-      setError(null);
+      };
+      current.onerror = () => {
+        setIsOpen(false);
+        connection.reportFailure();
+        // The browser reconnects after a lost connection, but gives up after an error response.
+        if (current.readyState === EventSource.CLOSED) retry = setTimeout(open, STREAM_RETRY_MS);
+      };
     };
-    es.onmessage = (evt) => {
-      try {
-        const rec = JSON.parse(evt.data) as LogRecord;
-        setLiveLogs((prev) => [rec, ...prev].slice(0, 200));
-      } catch {
-        // ignore keepalive
-      }
-    };
-    es.onerror = () => {
-      reportConnectionState('disconnected');
-      setError('Live log stream disconnected');
-    };
+    const onVisibilityChange = () => (document.visibilityState === 'hidden' ? close() : open());
 
+    const flush = setInterval(() => {
+      if (buffer.length === 0) return;
+      const added = buffer.slice(-MAX_LIVE_LOGS).reverse();
+      buffer = [];
+      setLogs((previous) => [...added, ...previous].slice(0, MAX_LIVE_LOGS));
+    }, LIVE_FLUSH_MS);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    open();
     return () => {
-      es.close();
-      sseRef.current = null;
+      clearInterval(flush);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      close();
     };
-  }, [liveMode]);
+  }, [isEnabled]);
 
-  const rows = liveMode
-    ? liveLogs.filter((l) => {
-      if (severity && l.severity.toLowerCase() !== severity.toLowerCase()) return false;
-      if (onlyErrors && !['error', 'critical'].includes(l.severity.toLowerCase())) return false;
-      if (debouncedQuery) {
-        const needle = debouncedQuery.toLowerCase();
-        return (
-          l.message.toLowerCase().includes(needle) ||
-          l.category.toLowerCase().includes(needle) ||
-          (l.traceId || '').toLowerCase().includes(needle)
-        );
-      }
-      return true;
-    })
-    : data?.items ?? [];
+  return { logs, setLogs, isOpen };
+}
+
+const isSame = (value: unknown, filter: string): boolean => !filter || text(value).toLowerCase() === filter.toLowerCase();
+const isErrorLog = (log: LogRecord): boolean => Boolean(log.exception) || ['Error', 'Critical'].includes(normalizeSeverity(log.severity));
+
+function matchesLive(log: LogRecord, filters: GlobalFilterState, params: Record<string, string>): boolean {
+  return (
+    isSame(log.serviceName, filters.service) &&
+    isSame(log.environment, filters.env) &&
+    isSame(log.instanceId, filters.instance) &&
+    isSame(log.traceId, params.traceId ?? '') &&
+    (!params.severity || normalizeSeverity(log.severity) === params.severity) &&
+    (params.onlyErrors !== 'true' || isErrorLog(log)) &&
+    (!params.query || [log.message, log.category, log.traceId, log.endpoint, log.exception?.type, log.exception?.message].some((part) => includesText(part, params.query)))
+  );
+}
+
+export const LogsView: React.FC<ViewProps> = ({ filters, refreshKey, params, setParams, inspect, notify }) => {
+  const { t } = usePrefs();
+  const [search, setSearch] = useState(params.query ?? '');
+  const query = useDebounced(search.trim());
+  const [isLive, setIsLive] = useState(false);
+  const [expanded, setExpanded] = useState('');
+  const stream = useLogStream(isLive);
+
+  const change = (next: Record<string, string>) => setParams({ page: '', ...next });
+  useEffect(() => {
+    if (query !== (params.query ?? '')) change({ query });
+  }, [query]);
+  useEffect(() => {
+    if ((params.query ?? '') !== query) setSearch(params.query ?? '');
+  }, [params.query]);
+
+  const page = Number(params.page) || 1;
+  const pageSize = Number(params.pageSize) || 50;
+  const onlyErrors = params.onlyErrors === 'true';
+  const criteria = { ...globalFilterParams(filters), query: params.query, severity: params.severity, traceId: params.traceId, onlyErrors: onlyErrors || undefined };
+  const result = useQuery<PagedResult<LogRecord>>(isLive ? null : '/api/logs', { ...criteria, page, pageSize }, refreshKey);
+
+  const liveRows = useMemo(() => stream.logs.filter((log) => matchesLive(log, filters, params)), [stream.logs, filters, params]);
+  const rows = isLive ? liveRows : (result.data?.items ?? []);
+  const lastRows = useRef<LogRecord[]>([]);
+  lastRows.current = rows;
+
+  const toggleLive = () => {
+    // The stream continues where the list ends.
+    if (!isLive) stream.setLogs(page === 1 ? lastRows.current.slice(0, 100) : []);
+    setIsLive((on) => !on);
+  };
+
+  const hasFilters = Boolean(params.query || params.severity || params.traceId || onlyErrors);
+  const resetFilters = () => {
+    setSearch('');
+    change({ query: '', severity: '', traceId: '', onlyErrors: '' });
+  };
 
   return (
-    <div className="space-y-3.5">
-      {/* Pro Filter Bar */}
-      <div className="rl-panel p-3.5 space-y-3">
-        <div className="flex flex-wrap items-center gap-2.5">
-          <SearchInput
-            value={query}
-            onChange={setQuery}
-            placeholder={t('LogSearchPlaceholder')}
-            className="flex-1 min-w-[220px]"
-          />
-
-          <button
-            type="button"
-            onClick={() => {
-              setLiveMode((v) => {
-                if (!v && data?.items) setLiveLogs(data.items.slice(0, 50));
-                return !v;
-              });
-            }}
-            className={`rl-btn ${liveMode
-              ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
-              : ''
-              }`}
-          >
-            {liveMode ? (
-              <>
-                <Pause className="h-3.5 w-3.5" />
-                {t('PauseStream')}
-                <span className="h-2 w-2 rounded-full bg-emerald-400 rl-live-dot" />
-              </>
-            ) : (
-              <>
-                <Radio className="h-3.5 w-3.5" />
-                {t('LiveStream')}
-              </>
-            )}
+    <section className="rl-panel flex flex-col overflow-hidden">
+      <div className="space-y-2.5 border-b border-borderc-subtle p-3.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <SearchInput value={search} onChange={setSearch} placeholder={t('LogSearchPlaceholder')} className="min-w-56 flex-1" />
+          <button type="button" aria-pressed={onlyErrors} onClick={() => change({ onlyErrors: onlyErrors ? '' : 'true', severity: '' })} className={`rl-btn ${onlyErrors ? 'rl-chip-active' : ''}`}>
+            <AlertCircle className="h-3.5 w-3.5" />
+            {t('OnlyErrors')}
           </button>
-
-          {hasRolePermission('Operator') && (
-            <>
-              <a
-                href={apiUrl('/api/logs/export/json', {
-                  ...globalFilterParams(filters),
-                  query: debouncedQuery || undefined,
-                  severity: severity || undefined,
-                  onlyErrors: onlyErrors || undefined,
-                })}
-                className="rl-btn"
-                download
-              >
-                <Download className="h-3.5 w-3.5" /> JSON
+          <button type="button" aria-pressed={isLive} onClick={toggleLive} className={`rl-btn min-w-32 ${isLive ? 'border-ok/40 bg-ok/10 text-ok-ink' : ''}`}>
+            {isLive ? <Pause className="h-3.5 w-3.5" /> : <Radio className="h-3.5 w-3.5" />}
+            {t(isLive ? 'PauseStream' : 'LiveStream')}
+          </button>
+          {hasRolePermission('Operator') &&
+            (['json', 'csv'] as const).map((format) => (
+              <a key={format} href={apiUrl(`/api/logs/export/${format}`, criteria)} className="rl-btn" download title={t(format === 'json' ? 'ExportJson' : 'ExportCsv')}>
+                <Download className="h-3.5 w-3.5" />
+                {format.toUpperCase()}
               </a>
-              <a
-                href={apiUrl('/api/logs/export/csv', {
-                  ...globalFilterParams(filters),
-                  query: debouncedQuery || undefined,
-                  severity: severity || undefined,
-                  onlyErrors: onlyErrors || undefined,
-                })}
-                className="rl-btn"
-                download
-              >
-                <Download className="h-3.5 w-3.5" /> CSV
-              </a>
-            </>
+            ))}
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <FilterChip active={!params.severity} onClick={() => change({ severity: '' })}>
+            {t('AllSeverities')}
+          </FilterChip>
+          {SEVERITIES.map((severity) => (
+            <FilterChip key={severity} active={params.severity === severity} onClick={() => change({ severity: params.severity === severity ? '' : severity, onlyErrors: '' })}>
+              {getSeverityLabel(severity, t)}
+            </FilterChip>
+          ))}
+          {params.traceId && <RemovableChip label={t('ColTraceId')} value={params.traceId} onRemove={() => change({ traceId: '' })} />}
+          {isLive && (
+            <span role="status" className={`ms-auto inline-flex items-center gap-1.5 text-2xs font-medium ${stream.isOpen ? 'text-ok-ink' : 'text-warn-ink'}`}>
+              <span className={`h-2 w-2 rounded-full ${stream.isOpen ? 'bg-ok' : 'bg-warn'} rl-live-dot`} />
+              {stream.isOpen ? t('LiveCount', { count: formatNumber(liveRows.length) }) : t('Connecting')}
+            </span>
           )}
         </div>
+      </div>
 
-        {/* Severity Multi-Facet Chips */}
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-1.5">
-            {SEVERITIES.map((sev) => (
-              <button
-                key={sev || 'all'}
-                type="button"
-                onClick={() => {
-                  setSeverity(sev);
-                  setPage(1);
-                }}
-                className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-all ${severity === sev
-                  ? 'border-brand/50 bg-brand-soft text-brand'
-                  : 'border-borderc-subtle bg-surface-2 text-ink-secondary hover:text-ink-primary'
-                  }`}
-              >
-                {sev || t('AllSeverities')}
-              </button>
+      <div className={`overflow-x-auto transition-opacity ${result.isStale && !isLive ? 'opacity-50' : ''}`}>
+        <table className="rl-table">
+          <thead>
+            <tr>
+              <th>{t('ColDate')}</th>
+              <th className="max-sm:hidden">{t('ColSeverity')}</th>
+              <th>{t('ColMessage')}</th>
+              <th className="max-sm:hidden">{t('LabelService')}</th>
+              <th className="w-20">
+                <span className="sr-only">{t('ViewTrace')}</span>
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((log) => (
+              <LogRow key={log.id} log={log} isExpanded={expanded === log.id} onToggle={() => setExpanded((id) => (id === log.id ? '' : log.id))} inspect={inspect} notify={notify} onFilterTrace={() => change({ traceId: text(log.traceId) })} />
             ))}
+          </tbody>
+        </table>
+        {rows.length === 0 &&
+          (isLive ? (
+            <EmptyState icon={<Radio className="h-5 w-5" />} title={t('WaitingForLogs')} subtitle={t('WaitingForLogsHint')} />
+          ) : result.error ? (
+            <ErrorState error={result.error} onRetry={result.reload} compact />
+          ) : result.isLoading ? (
+            <LoadingState compact />
+          ) : (
+            <EmptyState
+              icon={<FileText className="h-5 w-5" />}
+              title={t('NoLogsFound')}
+              action={
+                hasFilters ? (
+                  <button type="button" className="rl-btn" onClick={resetFilters}>
+                    {t('ResetFilters')}
+                  </button>
+                ) : undefined
+              }
+            />
+          ))}
+      </div>
+      {!isLive && result.data && <Pagination {...result.data} onChange={(p, size) => setParams({ page: p > 1 ? String(p) : '', pageSize: size === 50 ? '' : String(size) })} />}
+    </section>
+  );
+};
 
-            <button
-              type="button"
-              onClick={() => {
-                setOnlyErrors((v) => !v);
-                setPage(1);
-              }}
-              className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-all ${onlyErrors
-                ? 'border-rose-500/50 bg-rose-500/15 text-rose-700 dark:text-rose-400'
-                : 'border-borderc-subtle bg-surface-2 text-ink-secondary hover:text-ink-primary'
-                }`}
-            >
-              {t('OnlyErrors')}
+const LogRow: React.FC<{ log: LogRecord; isExpanded: boolean; onToggle: () => void; onFilterTrace: () => void } & Pick<ViewProps, 'inspect' | 'notify'>> = ({ log, isExpanded, onToggle, onFilterTrace, inspect, notify }) => {
+  const { t } = usePrefs();
+  const accent = ACCENTS[normalizeSeverity(log.severity)] ?? 'border-s-borderc-strong';
+  const properties = Object.entries(log.properties ?? {});
+  const [date, time] = splitTimestamp(log.timestampUtc);
+  return (
+    <>
+      <tr className="cursor-pointer" onClick={onToggle}>
+        <td className={`border-s-2 align-top whitespace-nowrap text-ink-muted tabular-nums ${accent}`}>
+          <span className="max-sm:hidden">{date} </span>
+          {time}
+        </td>
+        <td className="align-top max-sm:hidden">
+          <SeverityBadge severity={log.severity} />
+        </td>
+        <td className="w-full max-w-0 min-w-40 align-top sm:min-w-72 5xl:w-3/4">
+          <button type="button" aria-expanded={isExpanded} className="flex w-full items-start gap-1.5 text-start">
+            <ChevronDown className={`mt-0.5 h-3.5 w-3.5 shrink-0 text-ink-muted transition-transform ${isExpanded ? '' : '-rotate-90 rtl:rotate-90'}`} aria-hidden />
+            <span className="min-w-0 flex-1">
+              <span className={`block break-words ${isExpanded ? 'whitespace-pre-wrap' : 'line-clamp-2'}`}>{log.message}</span>
+              <span className="mt-0.5 block truncate font-mono text-2xs text-ink-muted" title={log.category}>
+                <span className="font-sans font-medium text-ink-secondary sm:hidden">
+                  {getSeverityLabel(log.severity, t)} · {log.serviceName} ·{' '}
+                </span>
+                {log.category}
+              </span>
+            </span>
+          </button>
+        </td>
+        <td className="max-w-40 truncate align-top text-ink-secondary max-sm:hidden" title={log.serviceName}>
+          {log.serviceName || '—'}
+        </td>
+        <td className="text-end align-top" onClick={(event) => event.stopPropagation()}>
+          {log.traceId && (
+            <button type="button" onClick={() => inspect(text(log.traceId))} title={`${t('ViewTrace')} · ${log.traceId}`} aria-label={t('ViewTrace')} className="rl-btn h-7 w-7 px-0 text-brand">
+              <GitBranch className="h-3.5 w-3.5" />
             </button>
-          </div>
-          <span className="text-[11px] text-ink-muted tabular-nums">
-            {liveMode ? `${rows.length} live` : `${data?.totalCount ?? 0} ${t('Entries')}`}
-          </span>
-        </div>
-      </div>
-
-      {/* Log Stream Table */}
-      <div className="rl-panel overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="rl-table">
-            <thead>
-              <tr>
-                <th className="w-9"></th>
-                <th className="w-[155px]">{t('ColDate')}</th>
-                <th className="w-[115px]">{t('ColSeverity')}</th>
-                <th className="w-[210px]">{t('ColCategory')}</th>
-                <th className="min-w-[260px]">{t('ColMessage')}</th>
-                <th className="w-[120px] text-end">{t('ColTraceId')}</th>
-              </tr>
-            </thead>
-            <tbody>
-              {rows.length > 0 ? (
-                rows.map((log, idx) => {
-                  const rowKey = log.id || `${log.timestampUtc}-${idx}`;
-                  const isExpanded = expandedId === rowKey;
-                  return (
-                    <React.Fragment key={rowKey}>
-                      <tr
-                        className={`cursor-pointer ${severityAccentBorder(log.severity)}`}
-                        onClick={() => setExpandedId(isExpanded ? null : rowKey)}
-                      >
-                        <td className="text-ink-muted">
-                          <ChevronDown
-                            className={`h-3.5 w-3.5 transition-transform ${isExpanded ? 'rotate-180 text-brand' : 'opacity-65'
-                              }`}
-                          />
-                        </td>
-                        <td className="font-mono text-[11px] tabular-nums text-ink-muted whitespace-nowrap">
-                          {formatTimestamp(log.timestampUtc)}
-                        </td>
-                        <td>
-                          <Badge tone={severityTone(log.severity)}>{log.severity}</Badge>
-                        </td>
-                        <td className="font-mono text-[11px] text-ink-secondary max-w-[210px] truncate" title={log.category}>
-                          {log.category}
-                        </td>
-                        <td className="font-mono text-xs text-ink-primary max-w-[460px] break-words">
-                          {log.message}
-                        </td>
-                        <td className="text-end" onClick={(e) => e.stopPropagation()}>
-                          {log.traceId ? (
-                            <button
-                              type="button"
-                              onClick={() => onInspectTrace(log.traceId!)}
-                              className="rounded-md bg-brand-soft px-2 py-0.5 font-mono text-[11px] font-medium text-brand hover:underline whitespace-nowrap"
-                              title={log.traceId}
-                            >
-                              {log.traceId.slice(0, 10)}
-                            </button>
-                          ) : (
-                            <span className="text-ink-muted">—</span>
-                          )}
-                        </td>
-                      </tr>
-                      {isExpanded && (
-                        <tr className="bg-surface-2/50 hover:bg-surface-2/50">
-                          <td colSpan={6} className="p-4 space-y-3">
-                            <div className="flex flex-wrap gap-4 text-[11px] text-ink-secondary font-mono">
-                              <span>{t('LabelService')}: <strong className="text-ink-primary">{log.serviceName || '—'}</strong></span>
-                              <span>{t('LabelEnvironment')}: <strong className="text-ink-primary">{log.environment || '—'}</strong></span>
-                              <span>{t('ColEndpoint')}: <strong className="text-ink-primary">{log.endpoint || '—'}</strong></span>
-                              <span>Span: <strong className="text-ink-primary">{log.spanId || '—'}</strong></span>
-                            </div>
-                            {log.properties && Object.keys(log.properties).length > 0 && (
-                              <pre className="rounded-lg border border-borderc-subtle bg-surface-2 dark:bg-surface-0 p-3 font-mono text-[11px] text-sky-900 dark:text-cyan-300 overflow-x-auto">
-                                {JSON.stringify(log.properties, null, 2)}
-                              </pre>
-                            )}
-                            {log.exception && (
-                              <div className="rounded-lg border border-rose-500/35 bg-rose-500/[0.08] p-3 font-mono text-[11px] text-rose-800 dark:text-rose-200 space-y-1.5">
-                                <div className="font-bold text-rose-700 dark:text-rose-400">
-                                  {log.exception.type}: {log.exception.message}
-                                </div>
-                                {log.exception.stackTrace && (
-                                  <pre className="max-h-52 overflow-auto rounded border border-rose-200 dark:border-rose-500/20 bg-rose-50 dark:bg-surface-0/90 p-2.5 whitespace-pre text-[10px] text-rose-900 dark:text-rose-200">
-                                    {log.exception.stackTrace}
-                                  </pre>
-                                )}
-                              </div>
-                            )}
-                          </td>
-                        </tr>
-                      )}
-                    </React.Fragment>
-                  );
-                })
-              ) : error ? (
-                <tr>
-                  <td colSpan={6}>
-                    <ErrorState error={error} onRetry={() => setRetrySeq((n) => n + 1)} compact />
-                  </td>
-                </tr>
-              ) : loading && !liveMode ? (
-                <tr>
-                  <td colSpan={6}>
-                    <LoadingState compact />
-                  </td>
-                </tr>
-              ) : (
-                <tr>
-                  <td colSpan={6}>
-                    <EmptyState icon={<FileText className="h-5 w-5" />} title={t('NoLogsFound')} />
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-
-        {!liveMode && data && data.totalCount > 0 && (
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-borderc-subtle px-4 py-2.5 text-xs text-ink-secondary">
-            <div className="tabular-nums">
-              {t('Page')} <strong>{data.page}</strong> {t('Of')} <strong>{Math.max(1, data.totalPages)}</strong> ·{' '}
-              {data.totalCount} {t('Entries')}
-            </div>
-            <div className="flex items-center gap-2">
-              <SelectDropdown
-                size="sm"
-                align="end"
-                searchable={false}
-                value={String(pageSize)}
-                onChange={(v) => {
-                  setPageSize(Number(v));
-                  setPage(1);
-                }}
-                options={[25, 50, 100].map((s) => ({
-                  value: String(s),
-                  label: `${s} ${t('ItemsPerPage')}`,
-                }))}
-                minMenuWidth={120}
-              />
-              <button
-                type="button"
-                className="rl-btn h-7"
-                disabled={page <= 1}
-                onClick={() => setPage((p) => Math.max(1, p - 1))}
-              >
-                <ChevronLeft className={`h-3.5 w-3.5 ${dir === 'rtl' ? 'rotate-180' : ''}`} /> {t('Prev')}
-              </button>
-              <button
-                type="button"
-                className="rl-btn h-7"
-                disabled={page >= data.totalPages}
-                onClick={() => setPage((p) => p + 1)}
-              >
-                {t('Next')} <ChevronRight className={`h-3.5 w-3.5 ${dir === 'rtl' ? 'rotate-180' : ''}`} />
-              </button>
-            </div>
-          </div>
-        )}
-      </div>
-    </div>
+          )}
+        </td>
+      </tr>
+      {isExpanded && (
+        <tr className="bg-surface-2/40 hover:bg-surface-2/40!">
+          <td colSpan={5} className="space-y-4 p-4!">
+            <dl className="grid grid-cols-2 gap-x-4 gap-y-3 sm:grid-cols-3 lg:grid-cols-5">
+              <Fact label={t('LabelEnvironment')}>{log.environment}</Fact>
+              <Fact label={t('LabelInstance')} mono>
+                {log.instanceId}
+              </Fact>
+              <Fact label={t('ColEndpoint')} mono>
+                {log.endpoint}
+              </Fact>
+              <Fact label={t('CorrelationId')} mono>
+                {log.correlationId}
+              </Fact>
+              <Fact label={t('ColTraceId')} mono>
+                {log.traceId && (
+                  <button type="button" onClick={onFilterTrace} title={t('FilterLogsByTrace')} className="text-start break-all text-brand hover:underline">
+                    {log.traceId}
+                  </button>
+                )}
+              </Fact>
+            </dl>
+            {properties.length > 0 && <CodeBlock title={t('Properties')} code={JSON.stringify(log.properties, null, 2)} notify={notify} />}
+            {log.exception && <ExceptionBlock exception={log.exception} notify={notify} />}
+          </td>
+        </tr>
+      )}
+    </>
   );
 };

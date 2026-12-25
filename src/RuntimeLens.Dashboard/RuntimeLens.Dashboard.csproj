@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFrameworks>net8.0;net9.0;net10.0</TargetFrameworks>
+    <TargetFrameworks>net8.0;net9.0;net10.0;net11.0</TargetFrameworks>
     <RootNamespace>RuntimeLens.Dashboard</RootNamespace>
     <AssemblyName>RuntimeLens.Dashboard</AssemblyName>
     <Description>Zero-CDN embedded React + Apache ECharts observability dashboard UI and REST/SSE API for ASP.NET Core featuring Trace Waterfall/Flame Graph/Compare, Log Explorer, Custom &amp; Public Dashboards, Multi-Channel Alerting, Interactive Login + ALTCHA, Service-Scoped Users, Profile, Audit Log, and 5 languages (EN/TR/DE/FR/AR RTL).</Description>
@@ -19,6 +19,8 @@
 
   <ItemGroup>
     <EmbeddedResource Include="Assets\**" />
+    <!-- WithCulture=false keeps the languages in the main assembly instead of satellite assemblies. -->
+    <EmbeddedResource Include="Localization\Locales\*.json" WithCulture="false" LogicalName="RuntimeLens.Dashboard.Locales.%(Filename).json" />
     <EmbeddedResource Include="..\..\icon.png" LogicalName="RuntimeLens.Dashboard.Assets.icon.png" />
   </ItemGroup>
 

@@ -1,8 +1,10 @@
 # RuntimeLens.Storage.SQLite
 
-**High-volume, daily time-partitioned embedded SQLite storage provider for [RuntimeLens](https://github.com/erbasaran/RuntimeLens.NET) — built for millions of requests per day with zero external database server.**
+**High-volume, daily time-partitioned embedded SQLite storage provider for [RuntimeLens](https://github.com/erbasaran/RuntimeLens.NET) — thousands of requests per second without a database server.**
 
 Persists traces, structured logs, metrics, runtime snapshots, alert history, custom dashboards, multi-channel notification settings, users (with per-service access scopes), and audit logs inside self-contained WAL-mode SQLite databases.
+
+> This package decides where RuntimeLens keeps its own telemetry. It is independent of the database your application uses.
 
 ## Installation
 
@@ -10,19 +12,19 @@ Persists traces, structured logs, metrics, runtime snapshots, alert history, cus
 dotnet add package RuntimeLens.Storage.SQLite
 ```
 
-**Supported Target Frameworks:** `netstandard2.0`, `net8.0`, `net9.0`, `net10.0`
+**Supported Target Frameworks:** `netstandard2.0`, `net8.0`, `net9.0`, `net10.0`, `net11.0`
 
 ## Why Use `RuntimeLens.Storage.SQLite`?
 
 - **Zero external database**: Self-contained native SQLite (`SQLitePCLRaw.bundle_e_sqlite3`) embedded directly inside your .NET process.
-- **Engineered for high volume (1M+ req/day × 365 days)**:
-  - **Daily time-partitioned shards** (`<name>.yyyy-MM-dd.db`) keep active B-tree indexes compact and prevent write amplification over months of retention.
-  - **Transparent GZip payload compression** (payloads ≥ 384 bytes) cuts disk usage by ~70–80%.
-  - **Pre-aggregated hourly rollups** (`rollup_hourly`) serve 30-day and 365-day dashboard overviews in <10 ms.
+- **Fast at any file size**: one file per day (`<name>.yyyy-MM-dd.db`) with indexes that grow in insertion order. On a laptop, a small span takes about 70 µs and a request span with HTTP details 125 µs, and the last of 200,000 rows costs no more than the first.
+- **Small files**: payloads from 384 bytes are compressed.
+- **Quick dashboards over long periods**: overviews read pre-aggregated rollups (`span_rollups`) instead of single spans.
 - **O(1) instant retention & disk-budget enforcement**:
   - Governed by `options.Retention` as the single source of truth (`KeepForDays(365).MaxDiskSizeGb(50)` — whichever comes first) with 85% low-watermark hysteresis.
   - Expired or over-budget daily shards are dropped instantly via `File.Delete` with zero `VACUUM` lock stalls.
-- **Unlocks full Dashboard persistence & security**: Implements `IRuntimeLensUserStore`, `INotificationConfigStore`, and `ITelemetryRollupStore` — automatically enabling interactive Login + ALTCHA, Root Admin, service-scoped users, self-service Profile, Audit Log, and live notification channel persistence (with automatic idempotent schema migrations on upgrades).
+- **Complete dashboard**: users, roles, audit log, custom dashboards, and notification channels are kept as well, so sign-in and user management become available.
+- **Automatic upgrades**: files of earlier versions are upgraded when they are opened.
 
 ## Quick Start
 

@@ -3,78 +3,34 @@
 [![NuGet Version](https://img.shields.io/nuget/v/RuntimeLens.svg)](https://www.nuget.org/packages/RuntimeLens)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-In-process APM, distributed tracing, structured logging, runtime metrics, multi-channel alerting, and a zero-CDN embedded observability dashboard for .NET applications — delivered as modular NuGet packages with zero external infrastructure required.
+Traces, logs, metrics, alerts, and a live topology map for .NET applications, delivered as NuGet packages. Add two lines to your application and open `/runtimelens`. There is no agent, no server, and no external service to run.
 
-![RuntimeLens Dashboard Overview](docs/assets/dashboard-overview.png)
+![RuntimeLens dashboard: requests, latency, error rate, and topology of a shop application](docs/assets/dashboard-overview.png)
 
-## Why RuntimeLens?
+## What You Get
 
-- **NuGet-first, in-process**: Install into any ASP.NET Core or .NET app and open `/runtimelens` — no Elasticsearch, Grafana, Seq, or Node.js required.
-- **Zero-CDN embedded dashboard**: React + Apache ECharts SPA compiled and embedded inside `RuntimeLens.Dashboard` — works seamlessly on air-gapped and internal networks.
-- **Full-stack telemetry**: Inbound HTTP requests, outbound `HttpClient`, Entity Framework Core SQL & transactions, StackExchange.Redis, structured `ILogger` logs correlated by `TraceId`, custom counters/gauges/histograms, and live CPU / Memory / GC / ThreadPool diagnostics.
-- **Bounded & low-overhead**: Async bounded `Channel<T>` batch pipeline (`0.56 ns / 0 B` when disabled, `3.94 ns / 0 B` when sampled out), automatic sensitive-data masking, and fluent single-source-of-truth retention (`KeepForDays(365).MaxDiskSizeGb(50)`).
-- **High-volume embedded SQLite**: Daily time-partitioned WAL-mode SQLite shards (`<name>.yyyy-MM-dd.db`), transparent GZip payload compression (~70–80% disk savings), pre-aggregated hourly rollups for sub-10ms 30d/365d views, and O(1) instant shard drops on retention/disk ceiling enforcement.
-- **Interactive Dashboard & Custom Layouts**: Dark/light themes, 5 built-in languages (`EN`, `TR`, `DE`, `FR`, `AR` with RTL), Kibana-style time range picker (default `15m`, presets, relative, custom range), flexible auto-refresh (`Auto: Off` default + presets + custom minutes/hours), Trace Waterfall / Call Tree / Flame Graph, side-by-side Trace Compare, live drag-and-drop Custom Dashboards (15 widget types), and hardened **Public Read-Only Share Links**.
-- **Built-in Users, Per-Service Access Control & Audit Trail**: On persistent storage (SQLite / JSONL) with authentication enabled, unlocks an interactive Login page protected by self-hosted unbranded **ALTCHA SHA-256 Proof-of-Work** + per-IP rate limiting, signed `HttpOnly` `SameSite=Strict` sessions, an irrevocable **Root Admin**, role-based users (`Viewer`, `Operator`, `Admin`), **service-scoped authorization** (*All Services* or *Selected Services* enforced server-side), **self-service Account Profile** (display name & password change), per-user `localStorage` workspace preferences, and a searchable **Audit Log**.
-- **Multi-Channel Alert Notifications with Repeat Cooldown**: Configure multiple independent **Email (SMTP Explicit STARTTLS with responsive HTML template & preview)**, **Webhook / API** (custom headers/auth + 1-click official presets for **Standard JSON**, **Slack**, **Microsoft Teams Workflows Adaptive Card v1.5**, **Discord**), and **Telegram Bot** (`HTML` + `link_preview_options`, 4096-char safe truncation) channels with manageable global & per-channel **repeat cooldown** (anti-spam) and service filters.
-- **Optional Central Collector & OpenTelemetry**: Run any ASP.NET Core host (or the optional 2-command Docker container) as a lightweight multi-service collector via `MapRuntimeLensIngestion`, or export via OTLP with `RuntimeLens.OpenTelemetry`.
+- **Everything one request did.** HTTP requests, outbound calls, SQL, Redis, and messages in one trace, with the logs written along the way, as a waterfall, call tree, or flame graph.
+- **A topology map without configuration.** Services, databases, caches, queues, and external APIs are found from the recorded calls. Colors show at a glance where errors or slow calls occur.
+- **Safe to run in production.** Requests only put finished telemetry into a bounded queue. If storage cannot keep up, telemetry is dropped, never requests delayed. See [Performance](#performance).
+- **Storage that fits your setup.** Memory, files, SQLite, PostgreSQL, SQL Server, or Oracle.
+- **Sensitive data masked by default.** Passwords, tokens, cookies, SQL literals, connection strings, and card numbers never reach storage.
+- **A complete dashboard.** Sign-in with roles and access per service, audit log, custom dashboards, public status links, alerts by email, webhook (Slack, Teams, Discord), and Telegram. Five languages, dark and light theme, no CDN: it works on isolated networks.
 
-## NuGet Packages
-
-| Package | Target Frameworks | Role |
-|---|---|---|
-| [`RuntimeLens.Abstractions`](src/RuntimeLens.Abstractions/README.md) | `netstandard2.0`, `net8.0`, `net9.0`, `net10.0` | Contracts, telemetry models, user/notification models, ingestion batch DTOs |
-| [`RuntimeLens`](src/RuntimeLens/README.md) | `netstandard2.0`, `net8.0`, `net9.0`, `net10.0` | Core engine, bounded async pipeline, masking, alerting, multi-channel notification dispatcher, InMemory & JSONL storage |
-| [`RuntimeLens.AspNetCore`](src/RuntimeLens.AspNetCore/README.md) | `net8.0`, `net9.0`, `net10.0` | HTTP middleware, `ILogger` capture, `DiagnosticSource` collector, `[ProfileMethod]`, optional `/runtimelens/ingest` endpoint |
-| [`RuntimeLens.Dashboard`](src/RuntimeLens.Dashboard/README.md) | `net8.0`, `net9.0`, `net10.0` | Embedded zero-CDN SPA & REST/SSE API, Login + ALTCHA, Users/Service-Scope/Audit, Profile, Custom & Public Dashboards |
-| [`RuntimeLens.Storage.SQLite`](src/RuntimeLens.Storage.SQLite/README.md) | `netstandard2.0`, `net8.0`, `net9.0`, `net10.0` | Embedded WAL-mode SQLite store with daily partitions, GZip compression, hourly rollups, and persistent user/audit/config tables |
-| [`RuntimeLens.Integrations.EntityFrameworkCore`](src/RuntimeLens.Integrations.EntityFrameworkCore/README.md) | `net8.0`, `net9.0`, `net10.0` | EF Core SQL command & transaction interceptors with SQL literal masking |
-| [`RuntimeLens.Integrations.Redis`](src/RuntimeLens.Integrations.Redis/README.md) | `netstandard2.0`, `net8.0`, `net9.0`, `net10.0` | StackExchange.Redis instrumented wrapper with slow/timeout tracking |
-| [`RuntimeLens.OpenTelemetry`](src/RuntimeLens.OpenTelemetry/README.md) | `netstandard2.0`, `net8.0`, `net9.0`, `net10.0` | OpenTelemetry `ActivitySource` bridging and optional OTLP trace/metric exporter |
-
-## Quick Start (ASP.NET Core)
-
-Install the packages:
+## Quick Start
 
 ```bash
 dotnet add package RuntimeLens.AspNetCore
 dotnet add package RuntimeLens.Dashboard
-dotnet add package RuntimeLens.Storage.SQLite # optional, recommended for persistence & user management
 ```
-
-Register RuntimeLens in `Program.cs`:
 
 ```csharp
 using RuntimeLens.AspNetCore.Extensions;
 using RuntimeLens.Dashboard.Extensions;
-using RuntimeLens.Storage.SQLite;
 
 var builder = WebApplication.CreateBuilder(args);
 
-builder.Services.AddRuntimeLens(options =>
-{
-    options.ServiceName = "OrdersApi";
-    options.Environment = builder.Environment.EnvironmentName;
-    // Keep up to 30 days or 2 GB on disk (whichever comes first)
-    options.Retention.KeepForDays(30).MaxDiskSizeGb(2);
-});
-
-// Optional: embedded daily-partitioned WAL SQLite persistence (default is InMemory)
-builder.Services.AddRuntimeLensSqliteStorage("data/runtimelens.db");
-
-builder.Services.AddRuntimeLensDashboard(dashboard =>
-{
-    dashboard.RoutePrefix = "/runtimelens";
-    dashboard.DefaultLanguage = "en"; // en, tr, de, fr, ar
-    dashboard.DefaultTheme = "dark";  // dark, light
-    dashboard.DefaultTimeRange = "15m";
-
-    // On SQLite/JSONL this activates Login + ALTCHA + Root Admin + Users/Service-Scope + Audit Log + Profile
-    dashboard.Authentication.Enabled = true;
-    dashboard.Authentication.Username = "admin";
-    dashboard.Authentication.Password = builder.Configuration["RuntimeLens:Password"]!;
-    dashboard.Authentication.SessionSigningKey = builder.Configuration["RuntimeLens:SessionKey"];
-});
+builder.Services.AddRuntimeLens();
+builder.Services.AddRuntimeLensDashboard();
 
 var app = builder.Build();
 
@@ -83,92 +39,160 @@ app.UseRuntimeLensDashboard();
 
 app.MapGet("/orders", (ILogger<Program> logger) =>
 {
-    logger.LogInformation("Orders endpoint handled");
-    return Results.Ok(new { status = "ok" });
+    logger.LogInformation("Orders listed"); // appears inside the trace of the request
+    return Results.Ok();
 });
 
 app.Run();
 ```
 
-Open `https://localhost:<port>/runtimelens` to inspect traces, structured logs, metrics, runtime health, alerts, and dashboards.
+Start the application and open `/runtimelens`. In development the dashboard needs no sign-in, and telemetry is kept in memory.
 
-## Key Production Features
-
-### 1. Users, Service-Scoped Access Control & Self-Service Profile
-When **both** persistent storage (SQLite or JSONL) and `Authentication.Enabled = true` are active:
-- **Interactive Login**: Self-hosted, zero-CDN, unbranded ALTCHA SHA-256 Proof-of-Work challenge + per-IP rate limiting (`LoginRateLimitPerMinute`, `AltchaRateLimitPerMinute`) + HMAC-SHA256 signed `HttpOnly` `SameSite=Strict` session cookies.
-- **Roles & Root Protection**: First admin is seeded as an immutable **Root Admin** (cannot be deleted, deactivated, demoted, or restricted). Additional accounts use practical roles: `Viewer` (read-only), `Operator` (+ alert ack & JSON/CSV export), and `Admin` (full management).
-- **Per-Service Authorization**: Grant each user access to **All Services** or restrict them to **Selected Services** — enforced strictly server-side across overview, traces, trace inspector, compare, logs, SSE stream, APM, dependencies, metrics, exceptions, alerts, widget queries, and exports.
-- **Self-Service Profile & Per-User Preferences**: Every logged-in user can update their display name and password from the sidebar profile card (`PUT /api/auth/profile`), while language, theme, auto-refresh interval, and sidebar state persist per account in `localStorage`.
-- **Audit Log**: Records sign-ins, failed logins, logouts, profile edits, user/dashboard/public-share/notification-channel changes, exports, and telemetry clears.
-
-> When running on `InMemory` storage or with `Authentication.Enabled = false`, user management and audit endpoints remain inactive automatically.
-
-### 2. Multi-Channel Alert Notifications & Repeat Cooldown
-Configure multiple independent channels of any type live in **Alerts → Notification Channels** (persisted in SQLite/JSONL, with secret redaction, test-send, and delivery history) or in code:
-- **Email (SMTP)**: Responsive enterprise HTML + plain-text email template with live HTML preview, Explicit STARTTLS (Port `587`), and multiple recipients.
-- **Webhook / API**: `POST`/`PUT`/`PATCH`, `None`/`Bearer`/`Basic`/`ApiKeyHeader` authentication, custom headers, and 1-click official payload presets for **Standard JSON**, **Slack**, **Microsoft Teams Workflows (Adaptive Card v1.5)**, and **Discord**.
-- **Telegram Bot**: Official Bot API `HTML` formatting with modern `link_preview_options`, automatic 4096-character safe truncation, multi-chat delivery, silent mode, and forum topic (`message_thread_id`) support.
-- **Repeat Cooldown (Anti-Spam)**: Global default (`DefaultCooldownMinutes`, default `15 min`, `0` = off) + optional per-channel override + per-channel `ServiceFilter` suppress duplicate notifications for the same firing rule & service until the cooldown elapses (while `Resolved` transitions notify immediately).
-
-### 3. Custom Dashboards & Hardened Public Read-Only Sharing
-- Build custom layouts with 15 widget types and live FLIP drag-and-drop card reordering (plus JSON export/import).
-- Optionally publish read-only public status links (`/runtimelens/public/{token}`) secured with 192-bit tokens, expiration, strict CSP / `X-Frame-Options` / `no-referrer` / `noindex` headers, dedicated per-IP rate limiting, response caching, and automatic stripping of sensitive log/trace/exception widgets.
-
-### 4. Lightweight Central Log & Trace Collector (Library or 2-Command Docker)
-Any ASP.NET Core host running RuntimeLens can accept `TelemetryIngestBatch` payloads from multiple .NET services over HTTPS:
-
-```csharp
-app.MapRuntimeLensIngestion(ingest =>
-{
-    ingest.RoutePath = "/runtimelens/ingest";
-    ingest.ApiKey = builder.Configuration["RuntimeLens:IngestApiKey"];
-});
-```
-
-Or launch the ready-to-run standalone Docker collector (backed by persistent SQLite WAL storage):
+**For production**, keep the telemetry on disk and protect the dashboard:
 
 ```bash
-cp .env.example .env          # set admin password, session key, and ingest API key
-docker compose up -d --build  # collector + dashboard at http://localhost:5080/runtimelens
+dotnet add package RuntimeLens.Storage.SQLite
 ```
 
-> **Sizing guidance**: Ideal for single apps (in-process) and small-to-medium internal fleets (2–20 services) where zero operational overhead matters. For cluster-wide multi-terabyte log aggregation or SIEM workloads, pair RuntimeLens with `RuntimeLens.OpenTelemetry` to export via OTLP to Seq, Elasticsearch, Loki, or Grafana Tempo.
-
-## Optional Integrations
-
-### Entity Framework Core
-
 ```csharp
-builder.Services.AddRuntimeLensEntityFrameworkCore(opt => opt.SlowQueryThresholdMs = 300);
+using RuntimeLens.Storage.SQLite;
 
-builder.Services.AddDbContext<AppDbContext>((sp, options) =>
-    options.UseSqlServer(connectionString).AddRuntimeLensInterceptors(sp));
-```
-
-### StackExchange.Redis
-
-```csharp
-builder.Services.AddRuntimeLensRedis(opt => opt.SlowCommandThresholdMs = 100);
-// Inject RuntimeLensRedisClient or call database.WithRuntimeLens(runtimeLens)
-```
-
-### OpenTelemetry & OTLP Export
-
-```csharp
-builder.Services.AddRuntimeLensOpenTelemetry(otel =>
+builder.Services.AddRuntimeLens(options =>
 {
-    otel.EnableOtlpExporter = true;
-    otel.OtlpEndpoint = "http://localhost:4317";
+    options.ServiceName = "OrdersApi";
+    options.Retention.KeepForDays(30).MaxDiskSizeGb(2); // whichever is reached first
+    options.Filters.IgnorePath("/health");
+});
+
+builder.Services.AddRuntimeLensSqliteStorage("data/runtimelens.db");
+
+builder.Services.AddRuntimeLensDashboard(dashboard =>
+{
+    dashboard.Authentication.Enabled = true;
+    dashboard.Authentication.Username = "admin";
+    dashboard.Authentication.Password = builder.Configuration["RuntimeLens:Password"]!;
 });
 ```
+
+## Topology
+
+![Topology map with services, databases, a cache, and a message queue](docs/assets/topology.png)
+
+The map is built from recorded calls, so it always shows the real architecture. Every node and connection carries its request rate, latency, and error rate, and leads to the matching traces with one click. Combine several services in one map with a [central collector](#several-services-one-dashboard).
+
+## Traces
+
+![Trace of a failed checkout: the waterfall leads from the request through three services to the slow bank API](docs/assets/trace.png)
+
+One view shows what a request did in every service it reached, what each step cost, and which logs were written along the way. The failed step is marked, so the cause of a slow or broken request is found without searching through log files.
+
+## What Is Recorded
+
+| Area | Recorded automatically | Needs one more line |
+|---|---|---|
+| HTTP | ASP.NET Core, `HttpClient`, gRPC client | |
+| Databases | SQL Server, PostgreSQL, MySQL, MariaDB, Oracle | Entity Framework Core, SQLite, and other ADO.NET providers |
+| NoSQL and search | MongoDB, Cosmos DB, Cassandra, Couchbase, Elasticsearch, OpenSearch | |
+| Cache | | Redis |
+| Messaging | RabbitMQ, MassTransit, NServiceBus, Wolverine, Rebus, KafkaFlow, Azure Service Bus, Event Hubs, NATS | Kafka (Confluent.Kafka), other brokers |
+| Runtime | CPU, memory, garbage collection, thread pool | Custom counters, gauges, and histograms |
+
+The libraries of the first column publish diagnostics themselves, some of them only in recent versions. Details and the additional lines are listed in the [configuration reference](docs/CONFIGURATION.md#automatic-instrumentation).
+
+## Which Packages Do I Need?
+
+Start with **`RuntimeLens.AspNetCore`** and **`RuntimeLens.Dashboard`**. The other packages are optional and answer two different questions.
+
+**What should be monitored?** Only for libraries that publish no complete diagnostics themselves:
+
+| Package | Records |
+|---|---|
+| [`RuntimeLens.Integrations.EntityFrameworkCore`](src/RuntimeLens.Integrations.EntityFrameworkCore/README.md) | Queries and transactions that **your application** runs through EF Core, for any database |
+| [`RuntimeLens.Integrations.Redis`](src/RuntimeLens.Integrations.Redis/README.md) | Commands of StackExchange.Redis |
+| [`RuntimeLens.Integrations.Kafka`](src/RuntimeLens.Integrations.Kafka/README.md) | Messages of Confluent.Kafka |
+
+RabbitMQ, MongoDB, Elasticsearch, and the others in the table above have no package because they need none: their clients already publish what RuntimeLens records.
+
+**Where should RuntimeLens store its own telemetry?** Choose at most one. Memory and JSON files are built in:
+
+| Package | Choose it for |
+|---|---|
+| [`RuntimeLens.Storage.SQLite`](src/RuntimeLens.Storage.SQLite/README.md) | One instance or a central collector, without a database server |
+| [`RuntimeLens.Storage.PostgreSql`](src/RuntimeLens.Storage.PostgreSql/README.md) | Several instances sharing one PostgreSQL database |
+| [`RuntimeLens.Storage.SqlServer`](src/RuntimeLens.Storage.SqlServer/README.md) | Several instances sharing one SQL Server or Azure SQL database |
+| [`RuntimeLens.Storage.Oracle`](src/RuntimeLens.Storage.Oracle/README.md) | Several instances sharing one Oracle database (preview) |
+
+The two choices are independent. An application that uses EF Core with SQL Server can keep its telemetry in SQLite, and storing telemetry in PostgreSQL does not require PostgreSQL in the application. Each database has its own package so that you only install the driver you use.
+
+| Other packages | Role |
+|---|---|
+| [`RuntimeLens`](src/RuntimeLens/README.md) | Core engine; enough for workers and console applications |
+| [`RuntimeLens.Abstractions`](src/RuntimeLens.Abstractions/README.md) | Contracts for class libraries and plugins, without dependencies |
+| [`RuntimeLens.OpenTelemetry`](src/RuntimeLens.OpenTelemetry/README.md) | Export through OTLP to Grafana Tempo, Jaeger, Seq, Elastic, and others |
+
+All packages support .NET 8, 9, 10, and 11. The core, SQLite, Redis, Kafka, and OpenTelemetry packages also support .NET Standard 2.0.
+
+## Performance
+
+| Load | Latency without RuntimeLens (P50 / P95) | With RuntimeLens and SQLite (P50 / P95) | Dropped telemetry |
+|---|---:|---:|---:|
+| 1,000 requests/s | 0.33 / 0.42 ms | 0.26 / 0.43 ms | 0% |
+| 5,000 requests/s | 0.08 / 0.10 ms | 0.10 / 0.15 ms | 0% |
+| 10,000 requests/s | 0.08 / 0.10 ms | 0.09 / 0.15 ms | 0% in 4 s, 9% in 40 s |
+| Full speed | 0.95 / 1.18 ms at 64,400 requests/s | 1.02 / 1.19 ms at 58,600 requests/s | 88% |
+
+Measured on a laptop with four cores, where the load generator runs as well; one trace and one log entry per request, no failed requests. Recording costs about 19 µs of CPU time per request, and 10 µs with 10% sampling; writing to SQLite comes on top, in the background. [Benchmarks](docs/BENCHMARKS.md) contains P99, memory, sustained load, storage speed, and the commands to repeat everything.
+
+## Several Services, One Dashboard
+
+Any application with RuntimeLens can receive the telemetry of others. The senders need one line:
+
+```csharp
+options.SendToCollector("https://observability.internal/runtimelens/ingest", apiKey);
+```
+
+A ready-to-run collector is included as a Docker image definition:
+
+```bash
+cp .env.example .env          # set the admin password and the API key (required)
+docker compose up -d --build  # http://localhost:5080/runtimelens
+```
+
+If the collector is unavailable, services keep working and send the waiting telemetry later. See the [central collector guide](docs/CENTRAL_COLLECTOR.md).
+
+> **When to use something else:** RuntimeLens is made for single applications and fleets of up to a few dozen services. For log volumes of many terabytes or compliance archives, export through [`RuntimeLens.OpenTelemetry`](src/RuntimeLens.OpenTelemetry/README.md) to a platform built for that.
+
+## Dashboard
+
+- **Charts**: comparison with the previous period, zoom by dragging, large view, and CSV export. The layout uses the full width of large monitors.
+- **Access**: with persistent storage and sign-in enabled, you manage users with the roles Viewer, Operator, and Admin, limit them to selected services, and follow every change in the audit log. A self-hosted proof-of-work check and rate limits protect the sign-in page.
+- **Languages**: English, Turkish, German, French, and Arabic (right to left). Offer all, some, or one of them:
+
+  ```csharp
+  dashboard.Languages = ["tr", "en"]; // the first one is the default; a single language hides the menu
+  ```
+
+- **Alerts**: rules for latency, error rate, CPU, memory, garbage collection, thread pool, and slow SQL or Redis. Notifications by email, webhook, and Telegram, with a repeat interval against alert floods.
+- **Custom dashboards**: 15 widget types, arranged by drag and drop, shared inside the team or as a public read-only link without sensitive data.
+
+## Upgrading from 2.0
+
+Applications need no code changes. After the update:
+
+- Users sign in once more, because sessions now end when a password changes. `SessionSigningKey` has become optional.
+- Outside the `Development` environment, the dashboard stays locked until `Authentication.Password` is set to a password of your own.
+- **Security fix:** on servers with Turkish or Azerbaijani culture, some secrets written in capital letters, such as `API_KEY: …` or `APIKEY=…`, were stored unmasked. Update these servers first, and replace secrets that may appear in older telemetry.
+- Existing SQLite files keep working. New daily files use a layout that stays fast as they grow: with 200,000 spans in one file, writing is about ten times faster.
+- Outbound `HttpClient` calls have their own category. Existing data is converted, so the filter also shows older calls.
+- The garbage collection alert fires from three full collections per interval instead of one.
 
 ## Documentation
 
-- [Configuration Reference](docs/CONFIGURATION.md) — storage providers, high-volume SQLite, retention, auth/ALTCHA/service-scoped users, masking, alerting, and multi-channel notifications
-- [Central Log & Trace Collector Guide](docs/CENTRAL_COLLECTOR.md) — Docker quickstart, manual collector host, client batch forwarding, and sizing checklist
-- [Benchmarks](docs/BENCHMARKS.md) — BenchmarkDotNet latency and allocation measurements
+- [Configuration reference](docs/CONFIGURATION.md): all options, storage providers, retention, access, masking, alerts
+- [Central collector guide](docs/CENTRAL_COLLECTOR.md): Docker, own host, behavior during outages, sizing
+- [Benchmarks](docs/BENCHMARKS.md): overhead per request, behavior under high traffic, storage throughput
+- Samples: [minimal API](samples/MinimalApiSample), [ASP.NET Core](samples/AspNetCoreSample), [central collector](samples/CentralCollector)
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT, see [LICENSE](LICENSE).

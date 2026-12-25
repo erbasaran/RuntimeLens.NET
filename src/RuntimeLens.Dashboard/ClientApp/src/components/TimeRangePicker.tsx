@@ -1,448 +1,237 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import {
-  Calendar,
-  ChevronDown,
-  ChevronLeft,
-  ChevronRight,
-  Clock,
-  History,
-} from 'lucide-react';
+import React, { useRef, useState } from 'react';
+import { ArrowRight, Calendar, ChevronDown, ChevronLeft, ChevronRight, Clock, History } from 'lucide-react';
 import type { GlobalFilterState } from '../types';
-import {
-  getDefaultTimeRange,
-  resolveFilterBounds,
-  toDatetimeLocalValue,
-} from '../lib/api';
-import { usePrefs } from '../lib/i18n';
+import { formatTimestamp, formatUptime, getTimeZoneLabel, parseInputTime, toInputTime } from '../lib/format';
+import { type Translate, usePrefs } from '../lib/i18n';
+import { isLiveRange, resolveFilterBounds } from '../lib/timeRange';
+import { Popover } from './Popover';
 import { SelectDropdown } from './SelectDropdown';
 
-interface TimeRangePickerProps {
-  filters: GlobalFilterState;
-  onChangeFilters: (next: GlobalFilterState) => void;
-}
+type RangeValue = Pick<GlobalFilterState, 'range' | 'from' | 'to'>;
 
-interface RecentRangeEntry {
-  range: string;
-  from: string;
-  to: string;
-  label: string;
-}
+const RECENT_KEY = 'runtimelens.recentRanges';
+const MAX_RECENT = 3;
+const MAX_AMOUNT: Record<string, number> = { m: 10_080, h: 720, d: 365 };
 
-const RECENT_STORAGE_KEY = 'runtimelens.recentTimeRanges';
+const PRESETS = ['5m', '15m', '30m', '1h', '3h', '6h', '12h', '24h', '7d', '30d', 'today', 'yesterday', 'week', 'all'];
+const PRESET_KEYS: Record<string, string> = { today: 'RangeToday', yesterday: 'RangeYesterday', week: 'RangeThisWeek', all: 'RangeAll' };
+const UNIT_KEYS: Record<string, string> = { m: 'TimeUnitMinutes', h: 'TimeUnitHours', d: 'TimeUnitDays' };
 
-const QUICK_PRESETS: Array<{ id: string; key: string }> = [
-  { id: '5m', key: 'Range5m' },
-  { id: '15m', key: 'Range15m' },
-  { id: '30m', key: 'Range30m' },
-  { id: '1h', key: 'Range1h' },
-  { id: '3h', key: 'Range3h' },
-  { id: '6h', key: 'Range6h' },
-  { id: '12h', key: 'Range12h' },
-  { id: '24h', key: 'Range24h' },
-  { id: '7d', key: 'Range7d' },
-  { id: '30d', key: 'Range30d' },
-  { id: 'today', key: 'RangeToday' },
-  { id: 'yesterday', key: 'RangeYesterday' },
-  { id: 'week', key: 'RangeThisWeek' },
-  { id: 'all', key: 'RangeAll' },
-];
-
-function formatCompactDate(val: string): string {
-  const d = new Date(val);
-  if (Number.isNaN(d.getTime())) return val;
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-}
-
-function formatSpanDuration(ms: number): string {
-  const mins = Math.round(ms / 60_000);
-  if (mins < 60) return `${mins}m`;
-  const hrs = Math.floor(mins / 60);
-  const remM = mins % 60;
-  if (hrs < 48) return remM > 0 ? `${hrs}h ${remM}m` : `${hrs}h`;
-  const days = Math.floor(hrs / 24);
-  const remH = hrs % 24;
-  return remH > 0 ? `${days}d ${remH}h` : `${days}d`;
-}
-
-export function formatRangeLabel(filters: GlobalFilterState, t: (k: string, fb?: string) => string): string {
-  if (filters.range === 'custom') {
-    if (filters.from && filters.to) {
-      return `${formatCompactDate(filters.from)} → ${formatCompactDate(filters.to)}`;
-    }
-    return t('AbsoluteRange');
+function readRecent(): RangeValue[] {
+  try {
+    const value: unknown = JSON.parse(localStorage.getItem(RECENT_KEY) ?? '[]');
+    return Array.isArray(value) ? value.filter((v): v is RangeValue => typeof v?.range === 'string').slice(0, MAX_RECENT) : [];
+  } catch {
+    return [];
   }
-
-  const preset = QUICK_PRESETS.find((p) => p.id === filters.range);
-  if (preset) return t(preset.key);
-
-  const match = /^(\d+)([mhd])$/.exec(filters.range || '');
-  if (match) {
-    const unitKey =
-      match[2] === 'm' ? 'TimeUnitMinutes' : match[2] === 'h' ? 'TimeUnitHours' : 'TimeUnitDays';
-    return `${t('LastLabel')} ${match[1]} ${t(unitKey)}`;
-  }
-
-  return t('Range15m');
 }
 
-export const TimeRangePicker: React.FC<TimeRangePickerProps> = ({ filters, onChangeFilters }) => {
+export function formatRangeLabel({ range, from, to }: RangeValue, t: Translate): string {
+  if (range === 'custom') {
+    const limits = [from, to].map((value) => formatTimestamp(parseInputTime(value), false));
+    // The day is only repeated when the range spans several.
+    return `${limits[0]} – ${limits[0].slice(0, 10) === limits[1].slice(0, 10) ? limits[1].slice(11) : to ? limits[1] : t('Now')}`;
+  }
+  const match = /^(\d+)([mhd])$/.exec(range);
+  if (!match) return t(PRESET_KEYS[range === 'this_week' ? 'week' : range] ?? 'RangeAll');
+  return PRESETS.includes(range) ? t(`Range${range}`) : t('LastAmount', { amount: match[1], unit: t(UNIT_KEYS[match[2]]) });
+}
+
+/** Turns a length of time into the notation of relative ranges, such as "15m", when it is a round one. */
+function toRelativeRange(milliseconds: number): string | null {
+  const minutes = Math.round(milliseconds / 60_000);
+  if (minutes < 1 || Math.abs(milliseconds - minutes * 60_000) > 2000) return null;
+  if (minutes % 1440 === 0) return `${minutes / 1440}d`;
+  return minutes % 60 === 0 ? `${minutes / 60}h` : `${minutes}m`;
+}
+
+export const TimeRangePicker: React.FC<{ filters: GlobalFilterState; onChange: (filters: GlobalFilterState) => void }> = ({ filters, onChange }) => {
   const { t, dir } = usePrefs();
   const [open, setOpen] = useState(false);
-  const [tab, setTab] = useState<'quick' | 'relative' | 'absolute'>('quick');
-  const [relAmount, setRelAmount] = useState<number>(45);
-  const [relUnit, setRelUnit] = useState<'m' | 'h' | 'd'>('m');
-  const [draftFrom, setDraftFrom] = useState<string>('');
-  const [draftTo, setDraftTo] = useState<string>('');
-  const [recent, setRecent] = useState<RecentRangeEntry[]>(() => {
-    try {
-      const raw = localStorage.getItem(RECENT_STORAGE_KEY);
-      return raw ? (JSON.parse(raw) as RecentRangeEntry[]).slice(0, 4) : [];
-    } catch {
-      return [];
-    }
-  });
+  const [amount, setAmount] = useState('45');
+  const [unit, setUnit] = useState('m');
+  const [draft, setDraft] = useState({ from: '', to: '' });
+  const [recent, setRecent] = useState(readRecent);
+  const anchor = useRef<HTMLButtonElement | null>(null);
 
-  const containerRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    const onOutside = (e: MouseEvent) => {
-      const target = e.target as Element | null;
-      if (target?.closest('[data-rl-portal]')) return;
-      if (containerRef.current && !containerRef.current.contains(target)) {
-        setOpen(false);
-      }
-    };
-    const onEsc = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
-    };
-    document.addEventListener('mousedown', onOutside);
-    document.addEventListener('keydown', onEsc);
-    return () => {
-      document.removeEventListener('mousedown', onOutside);
-      document.removeEventListener('keydown', onEsc);
-    };
-  }, []);
-
-  const pushRecent = (entry: RecentRangeEntry) => {
-    setRecent((prev) => {
-      const next = [
-        entry,
-        ...prev.filter((x) => !(x.range === entry.range && x.from === entry.from && x.to === entry.to)),
-      ].slice(0, 4);
-      try {
-        localStorage.setItem(RECENT_STORAGE_KEY, JSON.stringify(next));
-      } catch {
-        // ignore
-      }
-      return next;
-    });
+  const getBounds = () => {
+    const { fromUtc, toUtc } = resolveFilterBounds(filters);
+    const to = toUtc ? new Date(toUtc) : new Date();
+    return { from: fromUtc ? new Date(fromUtc) : new Date(to.getTime() - 900_000), to };
   };
 
-  const openPopover = () => {
-    const bounds = resolveFilterBounds(filters);
-    const now = new Date();
-    const fromDate = bounds.fromUtc ? new Date(bounds.fromUtc) : new Date(now.getTime() - 15 * 60_000);
-    const toDate = bounds.toUtc ? new Date(bounds.toUtc) : now;
-    setDraftFrom(filters.range === 'custom' && filters.from ? filters.from : toDatetimeLocalValue(fromDate));
-    setDraftTo(filters.range === 'custom' && filters.to ? filters.to : toDatetimeLocalValue(toDate));
-    setTab(filters.range === 'custom' ? 'absolute' : 'quick');
-    setOpen((o) => !o);
+  const show = () => {
+    const { from, to } = getBounds();
+    setDraft({ from: toInputTime(from), to: toInputTime(to) });
+    setOpen(true);
   };
 
-  const selectPreset = (presetId: string) => {
-    onChangeFilters({ ...filters, range: presetId, from: '', to: '' });
+  const select = (value: RangeValue, remember = false) => {
     setOpen(false);
+    onChange({ ...filters, ...value });
+    if (!remember) return;
+    const next = [value, ...recent.filter((r) => r.range !== value.range || r.from !== value.from || r.to !== value.to)].slice(0, MAX_RECENT);
+    setRecent(next);
+    try {
+      localStorage.setItem(RECENT_KEY, JSON.stringify(next));
+    } catch {
+      // The list of recent ranges is a convenience only.
+    }
   };
 
   const applyRelative = () => {
-    const safeAmount = Math.max(1, Math.min(relUnit === 'm' ? 10080 : relUnit === 'h' ? 720 : 365, Math.floor(relAmount || 15)));
-    const code = `${safeAmount}${relUnit}`;
-    const next: GlobalFilterState = { ...filters, range: code, from: '', to: '' };
-    onChangeFilters(next);
-    pushRecent({ range: code, from: '', to: '', label: formatRangeLabel(next, t) });
-    setOpen(false);
+    const value = Math.floor(Number(amount));
+    if (value > 0) select({ range: `${Math.min(MAX_AMOUNT[unit], value)}${unit}`, from: '', to: '' }, true);
   };
 
-  const validation = useMemo(() => {
-    if (!draftFrom || !draftTo) return { valid: false, spanMs: 0, error: '' };
-    const f = new Date(draftFrom).getTime();
-    const to = new Date(draftTo).getTime();
-    if (Number.isNaN(f) || Number.isNaN(to)) return { valid: false, spanMs: 0, error: '' };
-    if (f >= to) return { valid: false, spanMs: 0, error: t('InvalidRange') };
-    return { valid: true, spanMs: to - f, error: '' };
-  }, [draftFrom, draftTo, t]);
-
+  const from = parseInputTime(draft.from);
+  const to = parseInputTime(draft.to);
+  const isValid = from !== null && to !== null && from < to;
   const applyAbsolute = () => {
-    if (!validation.valid) return;
-    const next: GlobalFilterState = { ...filters, range: 'custom', from: draftFrom, to: draftTo };
-    onChangeFilters(next);
-    pushRecent({
-      range: 'custom',
-      from: draftFrom,
-      to: draftTo,
-      label: `${formatCompactDate(draftFrom)} → ${formatCompactDate(draftTo)}`,
-    });
-    setOpen(false);
+    if (isValid) select({ range: 'custom', from: from.toISOString(), to: to.toISOString() }, true);
   };
 
-  // Kibana-style window stepping (shift active window backward or forward by its duration)
-  const canStep = filters.range !== 'all';
-  const shiftWindow = (direction: -1 | 1) => {
-    const bounds = resolveFilterBounds(filters);
-    const now = Date.now();
-    const fromMs = bounds.fromUtc ? new Date(bounds.fromUtc).getTime() : now - 15 * 60_000;
-    const toMs = bounds.toUtc ? new Date(bounds.toUtc).getTime() : now;
-    const span = Math.max(60_000, toMs - fromMs);
-
-    let nextFrom = fromMs + direction * span;
-    let nextTo = toMs + direction * span;
-
-    // If stepping forward reaches or passes now, snap back cleanly to the relative preset
-    if (direction > 0 && nextTo >= now - 5_000) {
-      if (filters.range !== 'custom') {
-        onChangeFilters({ ...filters });
-        return;
-      }
-      nextTo = now;
-      nextFrom = now - span;
+  const isLive = isLiveRange(filters);
+  const shift = (direction: -1 | 1) => {
+    const { from: start, to: end } = getBounds();
+    const span = end.getTime() - start.getTime();
+    const nextEnd = end.getTime() + direction * span;
+    const relative = toRelativeRange(span);
+    // Stepping forward ends at "now", and from there the view moves on with time.
+    if (nextEnd >= Date.now() - 5000 && relative) {
+      onChange({ ...filters, range: relative, from: '', to: '' });
+      return;
     }
-
-    onChangeFilters({
-      ...filters,
-      range: 'custom',
-      from: toDatetimeLocalValue(new Date(nextFrom)),
-      to: toDatetimeLocalValue(new Date(nextTo)),
-    });
+    const clampedEnd = Math.min(nextEnd, Date.now());
+    onChange({ ...filters, range: 'custom', from: new Date(clampedEnd - span).toISOString(), to: new Date(clampedEnd).toISOString() });
   };
 
-  const activeLabel = formatRangeLabel(filters, t);
-  const defaultRange = getDefaultTimeRange();
+  const [Back, Forward] = dir === 'rtl' ? [ChevronRight, ChevronLeft] : [ChevronLeft, ChevronRight];
+  const stepClass = 'flex h-full w-7 shrink-0 items-center justify-center text-ink-secondary transition-colors hover:bg-surface-3 hover:text-ink-primary disabled:pointer-events-none disabled:opacity-35';
+  const Icon = filters.range === 'custom' ? Calendar : Clock;
 
   return (
-    <div className="relative flex items-center" ref={containerRef}>
-      <div className="flex items-center rounded-lg border border-borderc-subtle bg-surface-2 shadow-sm">
-        {/* Step Backward */}
-        <button
-          type="button"
-          disabled={!canStep}
-          onClick={() => shiftWindow(-1)}
-          title={t('StepBack')}
-          className="flex h-8 w-7 items-center justify-center border-e border-borderc-subtle text-ink-secondary hover:bg-surface-3 hover:text-ink-primary disabled:opacity-35 transition-colors rounded-s-lg"
-        >
-          <ChevronLeft className={`h-3.5 w-3.5 ${dir === 'rtl' ? 'rotate-180' : ''}`} />
-        </button>
+    <div className="flex h-8 min-w-0 items-stretch overflow-hidden rounded-lg border border-borderc-subtle bg-surface-2">
+      <button type="button" disabled={filters.range === 'all'} onClick={() => shift(-1)} title={t('StepBack')} aria-label={t('StepBack')} className={stepClass}>
+        <Back className="h-3.5 w-3.5" />
+      </button>
+      <button
+        ref={anchor}
+        type="button"
+        onClick={() => (open ? setOpen(false) : show())}
+        aria-expanded={open}
+        aria-haspopup="dialog"
+        className="flex min-w-0 items-center gap-2 border-x border-borderc-subtle px-2.5 text-xs font-medium text-ink-primary transition-colors hover:bg-surface-3"
+      >
+        <Icon className="h-3.5 w-3.5 shrink-0 text-ink-muted" aria-hidden />
+        <span className="truncate tabular-nums">{formatRangeLabel(filters, t)}</span>
+        <ChevronDown className={`h-3.5 w-3.5 shrink-0 text-ink-muted transition-transform ${open ? 'rotate-180' : ''}`} aria-hidden />
+      </button>
+      <button type="button" disabled={isLive} onClick={() => shift(1)} title={t('StepForward')} aria-label={t('StepForward')} className={stepClass}>
+        <Forward className="h-3.5 w-3.5" />
+      </button>
 
-        {/* Main Picker Trigger */}
-        <button
-          type="button"
-          onClick={openPopover}
-          className="flex h-8 items-center gap-2 px-2.5 text-xs font-medium text-ink-primary hover:bg-surface-3/60 transition-colors max-w-[290px]"
-        >
-          {filters.range === 'custom' ? (
-            <Calendar className="h-3.5 w-3.5 shrink-0 text-brand" />
-          ) : (
-            <Clock className="h-3.5 w-3.5 shrink-0 text-brand" />
-          )}
-          <span className="truncate tabular-nums">{activeLabel}</span>
-          <ChevronDown className={`h-3 w-3 shrink-0 text-ink-muted transition-transform ${open ? 'rotate-180' : ''}`} />
-        </button>
-
-        {/* Step Forward */}
-        <button
-          type="button"
-          disabled={!canStep}
-          onClick={() => shiftWindow(1)}
-          title={t('StepForward')}
-          className="flex h-8 w-7 items-center justify-center border-s border-borderc-subtle text-ink-secondary hover:bg-surface-3 hover:text-ink-primary disabled:opacity-35 transition-colors rounded-e-lg"
-        >
-          <ChevronRight className={`h-3.5 w-3.5 ${dir === 'rtl' ? 'rotate-180' : ''}`} />
-        </button>
-      </div>
-
-      {/* Kibana-style Super Date Picker Popover */}
-      {open && (
-        <div className="rl-popover-in absolute end-0 top-10 z-50 w-[340px] sm:w-[420px] max-w-[calc(100vw-1rem)] rounded-xl border border-borderc-strong bg-surface-1 shadow-elevated overflow-hidden">
-          {/* Mode Tabs */}
-          <div className="grid grid-cols-3 border-b border-borderc-subtle bg-surface-2/60 p-1 gap-1">
-            {[
-              { id: 'quick' as const, label: t('QuickSelect') },
-              { id: 'relative' as const, label: t('RelativeRange') },
-              { id: 'absolute' as const, label: t('AbsoluteRange') },
-            ].map((tb) => (
-              <button
-                key={tb.id}
-                type="button"
-                onClick={() => setTab(tb.id)}
-                className={`rounded-lg py-1.5 text-[11px] font-semibold transition-all ${tab === tb.id
-                  ? 'bg-brand text-white shadow-sm'
-                  : 'text-ink-secondary hover:text-ink-primary hover:bg-surface-3/60'
-                  }`}
-              >
-                {tb.label}
-              </button>
-            ))}
+      <Popover open={open} onClose={() => setOpen(false)} anchor={anchor} align="end" width={560} role="dialog" label={t('TimeRange')}>
+        <div className="grid sm:grid-cols-[13rem_1fr]">
+          <div className="border-b border-borderc-subtle p-2 sm:border-e sm:border-b-0">
+            <div className="grid grid-cols-2 gap-0.5 sm:grid-cols-1">
+              {PRESETS.map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  aria-pressed={filters.range === preset}
+                  onClick={() => select({ range: preset, from: '', to: '' })}
+                  className={`rounded-md px-2.5 py-1.5 text-start text-xs transition-colors ${filters.range === preset ? 'bg-brand-soft font-semibold text-brand' : 'text-ink-primary hover:bg-surface-2'}`}
+                >
+                  {formatRangeLabel({ range: preset, from: '', to: '' }, t)}
+                </button>
+              ))}
+            </div>
           </div>
 
-          <div className="p-3.5 space-y-3.5">
-            {tab === 'quick' && (
-              <>
-                <div>
-                  <div className="mb-2 text-[10px] font-semibold uppercase tracking-wider text-ink-muted">
-                    {t('CommonlyUsed')}
-                  </div>
-                  <div className="grid grid-cols-2 gap-1.5">
-                    {QUICK_PRESETS.map((p) => {
-                      const active = filters.range === p.id;
-                      const isDefault = p.id === defaultRange;
-                      return (
-                        <button
-                          key={p.id}
-                          type="button"
-                          onClick={() => selectPreset(p.id)}
-                          className={`flex items-center justify-between rounded-lg border px-2.5 py-1.5 text-start text-xs transition-all ${active
-                            ? 'border-brand/50 bg-brand-soft text-brand font-semibold'
-                            : 'border-borderc-subtle bg-surface-2/50 text-ink-primary hover:bg-surface-2 hover:border-borderc-strong'
-                            }`}
-                        >
-                          <span className="truncate">{t(p.key)}</span>
-                          {isDefault && (
-                            <span className="ms-1 rounded bg-surface-3 px-1 py-0.5 text-[9px] font-mono text-ink-muted">
-                              DEF
-                            </span>
-                          )}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                {recent.length > 0 && (
-                  <div className="border-t border-borderc-subtle pt-3">
-                    <div className="mb-1.5 flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-ink-muted">
-                      <History className="h-3 w-3" />
-                      {t('RecentlyUsed')}
-                    </div>
-                    <div className="space-y-1">
-                      {recent.map((r, idx) => (
-                        <button
-                          key={idx}
-                          type="button"
-                          onClick={() => {
-                            onChangeFilters({ ...filters, range: r.range, from: r.from, to: r.to });
-                            setOpen(false);
-                          }}
-                          className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-start font-mono text-[11px] text-ink-secondary hover:bg-surface-2 hover:text-ink-primary transition-colors"
-                        >
-                          <span className="truncate">{r.label}</span>
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-              </>
-            )}
-
-            {tab === 'relative' && (
-              <div className="space-y-3">
-                <div className="text-xs font-medium text-ink-secondary">{t('RelativeRange')}</div>
-                <div className="flex items-center gap-2">
-                  <span className="text-xs font-medium text-ink-muted shrink-0">{t('LastLabel')}</span>
-                  <input
-                    type="number"
-                    min={1}
-                    max={10080}
-                    value={relAmount}
-                    onChange={(e) => setRelAmount(Number(e.target.value))}
-                    className="rl-input w-24 font-mono"
-                  />
-                  <SelectDropdown
-                    size="md"
-                    searchable={false}
-                    value={relUnit}
-                    onChange={(v) => setRelUnit(v as 'm' | 'h' | 'd')}
-                    options={[
-                      { value: 'm', label: t('TimeUnitMinutes') },
-                      { value: 'h', label: t('TimeUnitHours') },
-                      { value: 'd', label: t('TimeUnitDays') },
-                    ]}
-                    className="flex-1"
-                    minMenuWidth={150}
-                  />
-                </div>
-                <div className="flex justify-end gap-2 pt-1">
-                  <button type="button" className="rl-btn" onClick={() => setOpen(false)}>
-                    {t('Cancel')}
-                  </button>
-                  <button type="button" className="rl-btn-primary" onClick={applyRelative}>
-                    {t('Apply')}
-                  </button>
-                </div>
+          <div className="flex min-w-0 flex-col gap-5 p-4">
+            <form
+              onSubmit={(event) => {
+                event.preventDefault();
+                applyAbsolute();
+              }}
+              className="space-y-3"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold">{t('AbsoluteRange')}</span>
+                <span className="text-2xs text-ink-muted">{t('TimeZoneLabel', { zone: getTimeZoneLabel() })}</span>
               </div>
-            )}
-
-            {tab === 'absolute' && (
-              <div className="space-y-3">
-                <div className="space-y-2.5">
-                  <label className="block space-y-1">
-                    <span className="text-[11px] font-medium text-ink-muted">{t('From')}</span>
-                    <input
-                      type="datetime-local"
-                      value={draftFrom}
-                      onChange={(e) => setDraftFrom(e.target.value)}
-                      className="rl-input w-full font-mono"
-                    />
+              <label className="block space-y-1">
+                <span className="rl-label">{t('From')}</span>
+                <input type="datetime-local" step={1} value={draft.from} onChange={(e) => setDraft({ ...draft, from: e.target.value })} className="rl-input w-full" />
+              </label>
+              <div className="space-y-1">
+                <div className="flex items-center justify-between">
+                  <label htmlFor="rl-range-to" className="rl-label">
+                    {t('ToLabel')}
                   </label>
-
-                  <label className="block space-y-1">
-                    <div className="flex items-center justify-between">
-                      <span className="text-[11px] font-medium text-ink-muted">{t('ToLabel')}</span>
-                      <button
-                        type="button"
-                        onClick={() => setDraftTo(toDatetimeLocalValue(new Date()))}
-                        className="text-[11px] font-medium text-brand hover:underline"
-                      >
-                        {t('SetToNow')}
-                      </button>
-                    </div>
-                    <input
-                      type="datetime-local"
-                      value={draftTo}
-                      onChange={(e) => setDraftTo(e.target.value)}
-                      className="rl-input w-full font-mono"
-                    />
-                  </label>
-                </div>
-
-                {validation.error ? (
-                  <div className="rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-400">
-                    {validation.error}
-                  </div>
-                ) : validation.valid ? (
-                  <div className="flex items-center justify-between rounded-lg bg-surface-2 px-2.5 py-1.5 text-[11px] text-ink-secondary">
-                    <span>{t('ColDuration')}</span>
-                    <strong className="font-mono text-ink-primary">{formatSpanDuration(validation.spanMs)}</strong>
-                  </div>
-                ) : null}
-
-                <div className="flex justify-end gap-2 pt-1">
-                  <button type="button" className="rl-btn" onClick={() => setOpen(false)}>
-                    {t('Cancel')}
+                  <button type="button" onClick={() => setDraft({ ...draft, to: toInputTime(new Date()) })} className="text-2xs font-medium text-brand hover:underline">
+                    {t('SetToNow')}
                   </button>
+                </div>
+                <input id="rl-range-to" type="datetime-local" step={1} value={draft.to} onChange={(e) => setDraft({ ...draft, to: e.target.value })} className="rl-input w-full" />
+              </div>
+              <div className="flex min-h-8 items-center justify-between gap-3">
+                <span className={`text-2xs ${isValid ? 'text-ink-muted' : 'text-crit-ink'}`}>
+                  {isValid ? `${t('ColDuration')}: ${formatUptime((to.getTime() - from.getTime()) / 1000)}` : t('InvalidRange')}
+                </span>
+                <button type="submit" disabled={!isValid} className="rl-btn-primary">
+                  {t('Apply')}
+                </button>
+              </div>
+            </form>
+
+            <form
+              onSubmit={(event) => {
+                event.preventDefault();
+                applyRelative();
+              }}
+              className="space-y-2 border-t border-borderc-subtle pt-4"
+            >
+              <span className="text-xs font-semibold">{t('RelativeRange')}</span>
+              <div className="flex items-center gap-2">
+                <input type="number" min={1} max={MAX_AMOUNT[unit]} value={amount} onChange={(e) => setAmount(e.target.value)} aria-label={t('RelativeRange')} className="rl-input w-20" />
+                <SelectDropdown
+                  className="min-w-0 flex-1"
+                  value={unit}
+                  onChange={setUnit}
+                  options={Object.entries(UNIT_KEYS).map(([value, key]) => ({ value, label: t(key) }))}
+                  ariaLabel={t('RelativeRange')}
+                  minMenuWidth={120}
+                />
+                <button type="submit" className="rl-btn">
+                  {t('Apply')}
+                </button>
+              </div>
+            </form>
+
+            {recent.length > 0 && (
+              <div className="border-t border-borderc-subtle pt-3">
+                <div className="mb-1 flex items-center gap-1.5 text-2xs font-medium text-ink-muted">
+                  <History className="h-3 w-3" aria-hidden />
+                  {t('RecentlyUsed')}
+                </div>
+                {recent.map((entry) => (
                   <button
+                    key={`${entry.range}|${entry.from}|${entry.to}`}
                     type="button"
-                    disabled={!validation.valid}
-                    className="rl-btn-primary"
-                    onClick={applyAbsolute}
+                    onClick={() => select(entry)}
+                    className="group flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-start text-xs text-ink-secondary tabular-nums hover:bg-surface-2 hover:text-ink-primary"
                   >
-                    {t('Apply')}
+                    <span className="truncate">{formatRangeLabel(entry, t)}</span>
+                    <ArrowRight className="h-3 w-3 shrink-0 opacity-0 group-hover:opacity-100 rtl:rotate-180" aria-hidden />
                   </button>
-                </div>
+                ))}
               </div>
             )}
           </div>
         </div>
-      )}
+      </Popover>
     </div>
   );
 };

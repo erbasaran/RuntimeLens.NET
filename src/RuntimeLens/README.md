@@ -2,7 +2,7 @@
 
 **In-process APM, distributed tracing, structured logging, metrics, masking, and multi-channel alerting for .NET — zero external infrastructure required.**
 
-`RuntimeLens` is the core telemetry engine powering the [RuntimeLens](https://github.com/erbasaran/RuntimeLens.NET) observability suite. Use it directly in worker services, console apps, and libraries, or pair it with `RuntimeLens.AspNetCore`, `RuntimeLens.Dashboard`, and `RuntimeLens.Storage.SQLite` for full-stack web observability with an embedded zero-CDN dashboard.
+`RuntimeLens` is the core telemetry engine powering the [RuntimeLens](https://github.com/erbasaran/RuntimeLens.NET) observability suite. Use it directly in worker services and console applications. Web applications install `RuntimeLens.AspNetCore` and `RuntimeLens.Dashboard`, which bring this package along.
 
 ![RuntimeLens Dashboard Overview](https://raw.githubusercontent.com/erbasaran/RuntimeLens.NET/main/docs/assets/dashboard-overview.png)
 
@@ -12,14 +12,16 @@
 dotnet add package RuntimeLens
 ```
 
-**Supported Target Frameworks:** `netstandard2.0`, `net8.0`, `net9.0`, `net10.0` · **AOT & Trimming Friendly**
+**Supported Target Frameworks:** `netstandard2.0`, `net8.0`, `net9.0`, `net10.0`, `net11.0` · **AOT & Trimming Friendly**
 
 > **Building an ASP.NET Core web app?** Install `RuntimeLens.AspNetCore` (which transitively references `RuntimeLens`), `RuntimeLens.Dashboard`, and optionally `RuntimeLens.Storage.SQLite`.
 
 ## What This Package Gives You
 
-- **Ultra-low-overhead tracing**: W3C `Activity` correlation, call-tree capture, per-span memory & GC deltas, and head sampling (`0.56 ns / 0 B` disabled, `3.94 ns / 0 B` sampled out).
-- **Non-blocking bounded pipeline**: Lock-free `Channel<T>` batching with configurable queue capacity, batch size, flush interval, and drop policy (`DropOldest`, `DropNewest`, `Wait`) so observability never stalls application threads.
+- **Tracing with little overhead**: W3C trace context, nested operations, memory and GC deltas per span, and sampling. A span with two tags takes about 4 µs on the calling thread, a span that is not sampled 42 ns.
+- **Automatic instrumentation**: `HttpClient`, SQL Server, PostgreSQL, MySQL, Oracle, MongoDB, Elasticsearch, RabbitMQ, MassTransit, Azure Service Bus, and more are recorded without further code.
+- **Non-blocking bounded pipeline**: A bounded `Channel<T>` with configurable capacity, batch size, flush interval, and drop policy. Application threads only add to the queue.
+- **Central collector**: `options.SendToCollector(endpoint, apiKey)` sends a masked copy of the telemetry to another application, compressed and with retries.
 - **Built-in storage & single-source-of-truth retention**:
   - `InMemoryStorageProvider` — zero-disk ring buffer for development and ephemeral services.
   - `JsonLinesStorageProvider` — source-generated append-only JSONL with rotation plus persistent user, audit, dashboard, and notification config storage.
@@ -75,18 +77,16 @@ using (var scope = engine.StartScope("GenerateMonthlyInvoices", category: "Worke
 }
 ```
 
-## Choosing RuntimeLens Packages
+## Other RuntimeLens Packages
 
-| Package | When to Install |
+| Package | Install it to |
 |---|---|
-| `RuntimeLens.Abstractions` | Domain libraries, custom plugins, or remote services sending `TelemetryIngestBatch` payloads |
-| **`RuntimeLens`** *(this package)* | Core engine for workers, console apps, or direct programmatic instrumentation |
-| `RuntimeLens.AspNetCore` | ASP.NET Core HTTP profiling, `ILogger` correlation, `DiagnosticSource` SQL/HTTP capture, `/runtimelens/ingest` |
-| `RuntimeLens.Dashboard` | Embedded zero-CDN React + ECharts dashboard UI, Login + ALTCHA, Users/Service-Scope, Profile, Audit Log |
-| `RuntimeLens.Storage.SQLite` | Production daily-partitioned WAL SQLite storage with GZip compression & hourly rollups |
-| `RuntimeLens.Integrations.EntityFrameworkCore` | EF Core SQL command & transaction interceptors with SQL literal masking |
-| `RuntimeLens.Integrations.Redis` | `StackExchange.Redis` profiling wrapper with slow & timeout tracking |
-| `RuntimeLens.OpenTelemetry` | External `ActivitySource` bridging and opt-in OTLP trace/metric export |
+| `RuntimeLens.AspNetCore` | record requests, logs, and calls of an ASP.NET Core application, or receive telemetry of other services |
+| `RuntimeLens.Dashboard` | get the dashboard at `/runtimelens` |
+| `RuntimeLens.Integrations.EntityFrameworkCore`, `.Redis`, `.Kafka` | monitor libraries that publish no complete diagnostics themselves |
+| `RuntimeLens.Storage.SQLite`, `.PostgreSql`, `.SqlServer`, `.Oracle` | keep the telemetry of RuntimeLens in a database; choose at most one |
+| `RuntimeLens.OpenTelemetry` | export through OTLP |
+| `RuntimeLens.Abstractions` | use the contracts in class libraries and plugins without further dependencies |
 
 ## Documentation & Source
 

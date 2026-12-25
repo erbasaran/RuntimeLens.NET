@@ -1,5 +1,8 @@
 using BenchmarkDotNet.Attributes;
+using BenchmarkDotNet.Configs;
+using BenchmarkDotNet.Jobs;
 using BenchmarkDotNet.Running;
+using BenchmarkDotNet.Toolchains.InProcess.Emit;
 using RuntimeLens;
 using RuntimeLens.Abstractions;
 using RuntimeLens.Abstractions.Models;
@@ -8,7 +11,9 @@ using RuntimeLens.Security;
 using RuntimeLens.Storage;
 using RuntimeLens.Storage.SQLite;
 
-BenchmarkSwitcher.FromAssembly(typeof(RuntimeLensBenchmarks).Assembly).Run(args);
+// The in-process toolchain runs on every .NET version, including those which BenchmarkDotNet does not know yet.
+var job = Job.ShortRun.WithToolchain(InProcessEmitToolchain.Instance);
+BenchmarkSwitcher.FromAssembly(typeof(RuntimeLensBenchmarks).Assembly).Run(args, DefaultConfig.Instance.AddJob(job));
 
 [MemoryDiagnoser]
 public class RuntimeLensBenchmarks : IDisposable
@@ -22,6 +27,9 @@ public class RuntimeLensBenchmarks : IDisposable
     private SqliteStorageProvider _sqliteStore = null!;
     private string _tempDir = string.Empty;
     private TraceSnapshot[] _batch100 = null!;
+    private TraceSnapshot[] _batch1000 = null!;
+    private TraceSnapshot[][] _batches = null!;
+    private int _nextBatch;
 
     [GlobalSetup]
     public void Setup()
@@ -55,10 +63,10 @@ public class RuntimeLensBenchmarks : IDisposable
             EnableWalMode = true
         });
 
-        _batch100 = Enumerable.Range(0, 100).Select(i => new TraceSnapshot
+        static TraceSnapshot[] CreateBatch(int count) => Enumerable.Range(0, count).Select(i => new TraceSnapshot
         {
-            TraceId = $"bench-trace-{i}",
-            SpanId = $"bench-span-{i}",
+            TraceId = Guid.NewGuid().ToString("N"),
+            SpanId = Guid.NewGuid().ToString("N")[..16],
             OperationName = $"GET /api/orders/{i}",
             Endpoint = "GET /api/orders/{id}",
             Category = "HTTP",
@@ -67,6 +75,10 @@ public class RuntimeLensBenchmarks : IDisposable
             DurationMs = 12.5 + (i % 50),
             MemoryAllocatedBytes = 2048
         }).ToArray();
+        _batch100 = CreateBatch(100);
+        _batch1000 = CreateBatch(1000);
+        // More spans than the stores keep in memory, so that no span is stored again while it is still present.
+        _batches = Enumerable.Range(0, 200).Select(_ => CreateBatch(100)).ToArray();
 
         // Pre-seed storage for query benchmarks
         for (var b = 0; b < 10; b++)
@@ -103,6 +115,15 @@ public class RuntimeLensBenchmarks : IDisposable
         scope.AddTag("http.status_code", "200");
     }
 
+    [Benchmark(Description = "Log entry with two properties")]
+    public void Log_Record() => _enabledEngine.RecordLog(new LogRecord
+    {
+        Severity = LogSeverity.Information,
+        Category = "Orders",
+        Message = "Order 42 with 20 lines loaded",
+        Properties = { ["OrderId"] = "42", ["Lines"] = "20" }
+    });
+
     [Benchmark(Description = "Scope lifecycle (0% Sampling)")]
     public void Scope_ZeroSampling()
     {
@@ -127,13 +148,28 @@ public class RuntimeLensBenchmarks : IDisposable
     }
 
     [Benchmark(Description = "InMemory Batch Store (100 traces)")]
-    public ValueTask InMemory_StoreBatch100() => _inMemoryStore.StoreTracesBatchAsync(_batch100);
+    public ValueTask InMemory_StoreBatch100() => _inMemoryStore.StoreTracesBatchAsync(_batches[_nextBatch++ % _batches.Length]);
 
     [Benchmark(Description = "JSONL Batch Store (100 traces)")]
-    public ValueTask Jsonl_StoreBatch100() => _jsonlStore.StoreTracesBatchAsync(_batch100);
+    public ValueTask Jsonl_StoreBatch100() => _jsonlStore.StoreTracesBatchAsync(_batches[_nextBatch++ % _batches.Length]);
 
     [Benchmark(Description = "SQLite WAL Batch Store (100 traces)")]
-    public ValueTask Sqlite_StoreBatch100() => _sqliteStore.StoreTracesBatchAsync(_batch100);
+    public ValueTask Sqlite_StoreBatch100() => _sqliteStore.StoreTracesBatchAsync(WithNewIds(_batch100));
+
+    [Benchmark(Description = "SQLite WAL Batch Store (1000 traces)")]
+    public ValueTask Sqlite_StoreBatch1000() => _sqliteStore.StoreTracesBatchAsync(WithNewIds(_batch1000));
+
+    // Storing the same spans again would only replace rows, which is not what happens in production.
+    private static TraceSnapshot[] WithNewIds(TraceSnapshot[] batch)
+    {
+        foreach (var span in batch)
+        {
+            span.TraceId = Guid.NewGuid().ToString("N");
+            span.SpanId = span.TraceId.Substring(16);
+            span.StartTimestampUtc = DateTime.UtcNow;
+        }
+        return batch;
+    }
 
     [Benchmark(Description = "InMemory Paginated Query (1000 traces)")]
     public ValueTask<PagedQueryResult<TraceSnapshot>> InMemory_Query1000()

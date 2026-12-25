@@ -20,6 +20,7 @@ namespace RuntimeLens.Analysis;
 /// </summary>
 public sealed class AlertNotificationDispatcher : INotificationProvider, IDisposable
 {
+    private static readonly string UserAgent = "RuntimeLens/" + typeof(AlertNotificationDispatcher).Assembly.GetName().Version?.ToString(2);
     private const int MaxDeliveryHistory = 100;
     private const int MaxCooldownEntries = 2048;
     private const int TelegramMaxHtmlLength = 4000;
@@ -586,7 +587,7 @@ public sealed class AlertNotificationDispatcher : INotificationProvider, IDispos
             {
                 Content = new StringContent(payload, Encoding.UTF8, "application/json")
             };
-            request.Headers.TryAddWithoutValidation("User-Agent", "RuntimeLens/2.0");
+            request.Headers.TryAddWithoutValidation("User-Agent", UserAgent);
 
             ApplyWebhookAuth(request, cfg);
 
@@ -688,7 +689,7 @@ public sealed class AlertNotificationDispatcher : INotificationProvider, IDispos
                 {
                     Content = new StringContent(bodyJson, Encoding.UTF8, "application/json")
                 };
-                request.Headers.TryAddWithoutValidation("User-Agent", "RuntimeLens/2.0");
+                request.Headers.TryAddWithoutValidation("User-Agent", UserAgent);
 
                 using var response = await _httpClient.SendAsync(request, linkedCts.Token).ConfigureAwait(false);
                 lastStatus = (int)response.StatusCode;
@@ -767,7 +768,7 @@ public sealed class AlertNotificationDispatcher : INotificationProvider, IDispos
         }
 
         var footer = string.Empty;
-        var link = AlertEmailTemplateBuilder.BuildSafeDashboardLink(cfg.DashboardBaseUrl);
+        var link = AlertEmailTemplateBuilder.BuildAlertLink(cfg.DashboardBaseUrl, alert, isTest);
         if (!string.IsNullOrEmpty(link))
         {
             footer = "\n\n<a href=\"" + WebUtility.HtmlEncode(link) + "\">Open in RuntimeLens Dashboard</a>";
@@ -986,7 +987,8 @@ public sealed class AlertNotificationDispatcher : INotificationProvider, IDispos
     {
         var ruleKey = !string.IsNullOrWhiteSpace(alert.RuleId) ? alert.RuleId.Trim() : (alert.RuleName ?? string.Empty).Trim();
         var svcKey = (alert.ServiceName ?? string.Empty).Trim();
-        return $"{channelId}|{ruleKey}|{svcKey}|{(int)alert.State}";
+        // A warning that becomes critical is news and must not wait for the repeat interval of the warning.
+        return $"{channelId}|{ruleKey}|{svcKey}|{(alert.Environment ?? string.Empty).Trim()}|{(int)alert.State}|{(int)alert.Severity}";
     }
 
     private static bool MatchesServiceFilter(AlertNotificationChannel channel, string? serviceName)

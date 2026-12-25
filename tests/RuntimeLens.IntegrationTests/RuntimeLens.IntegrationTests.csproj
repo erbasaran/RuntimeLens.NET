@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFrameworks>net10.0;net11.0</TargetFrameworks>
     <RootNamespace>RuntimeLens.IntegrationTests</RootNamespace>
   </PropertyGroup>
 
@@ -14,6 +14,11 @@
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>
     <PackageReference Include="xunit.v3" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Linked instead of referenced: both samples have a class named Program -->
+    <Compile Include="..\..\samples\CentralCollector\CollectorSecurity.cs" Link="CollectorSecurity.cs" />
   </ItemGroup>
 
   <ItemGroup>

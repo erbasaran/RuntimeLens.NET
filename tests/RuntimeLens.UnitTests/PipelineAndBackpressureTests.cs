@@ -60,7 +60,6 @@ public class PipelineAndBackpressureTests
             });
         }
 
-        await Task.Delay(120, ct);
         var stats = engine.GetPipelineStats();
         stats.DroppedCount.Should().BeGreaterThan(0);
     }
@@ -78,8 +77,7 @@ public class PipelineAndBackpressureTests
         await using (var engine = new RuntimeLensEngine(Microsoft.Extensions.Options.Options.Create(opts), flakyStore))
         {
             engine.CaptureSnapshot(new TraceSnapshot { TraceId = "retry-1", SpanId = "retry-s1", OperationName = "RetryOp" });
-            await engine.FlushAsync(TimeSpan.FromSeconds(2), ct);
-            await Task.Delay(150, ct);
+            await engine.FlushAsync(TimeSpan.FromSeconds(10), ct);
         }
 
         flakyStore.StoredCount.Should().Be(1);
@@ -89,7 +87,7 @@ public class PipelineAndBackpressureTests
         await using (var engine2 = new RuntimeLensEngine(Microsoft.Extensions.Options.Options.Create(opts), brokenStore))
         {
             engine2.CaptureSnapshot(new TraceSnapshot { TraceId = "broken-1", SpanId = "broken-s1", OperationName = "BrokenOp" });
-            await Task.Delay(200, ct);
+            await engine2.FlushAsync(TimeSpan.FromSeconds(10), ct);
             engine2.GetPipelineStats().FailedCount.Should().BeGreaterThanOrEqualTo(1);
         }
     }
@@ -124,8 +122,7 @@ public class PipelineAndBackpressureTests
         }, ct)).ToArray();
 
         await Task.WhenAll(tasks);
-        await engine.FlushAsync(TimeSpan.FromSeconds(3), ct);
-        await Task.Delay(100, ct);
+        await engine.FlushAsync(TimeSpan.FromSeconds(10), ct);
 
         var stats = engine.GetPipelineStats();
         stats.FailedCount.Should().Be(0);
@@ -183,8 +180,7 @@ public class PipelineAndBackpressureTests
             Array.Fill(buf, (byte)1);
         }
 
-        await engine.FlushAsync(TimeSpan.FromSeconds(2), ct);
-        await Task.Delay(100, ct);
+        await engine.FlushAsync(TimeSpan.FromSeconds(10), ct);
 
         var traces = await engine.Storage.GetTracesAsync(20, cancellationToken: ct);
         traces.Should().ContainSingle(t => t.OperationName == "AllowedOp");

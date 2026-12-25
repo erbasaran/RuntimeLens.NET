@@ -1,525 +1,273 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { RefreshCw, WifiOff } from 'lucide-react';
-import type { CurrentUserInfo, GlobalFilterState, NavViewId, OverviewResponse, SettingsResponse } from './types';
-import {
-  apiGet,
-  apiMutate,
-  checkBackendHealth,
-  type ConnectionState,
-  formatApiError,
-  getBootConfig,
-  getDefaultTimeRange,
-  globalFilterParams,
-  isAbortError,
-  subscribeConnectionState,
-} from './lib/api';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AlertCircle, RefreshCw, WifiOff } from 'lucide-react';
+import type { CurrentUserInfo, GlobalFilterState, NavViewId, StatusResponse } from './types';
+import { apiMutate, apiUrl, formatApiError } from './lib/api';
+import { getBootConfig, updateCurrentUser } from './lib/config';
+import { connection, useConnectionState, useIsLoading } from './lib/connection';
 import { AppPreferencesProvider, usePrefs } from './lib/i18n';
-import { Sidebar } from './components/Sidebar';
-import { TopBar } from './components/TopBar';
-import { GlobalFilterBar } from './components/GlobalFilterBar';
-import { ConfirmModal, ToastItem, ToastStack } from './components/UiPrimitives';
-import { TraceInspectorModal } from './components/TraceInspectorModal';
+import { useRoute, type ViewParams } from './lib/router';
+import { globalFilterParams, isLiveRange } from './lib/timeRange';
+import { useQuery } from './lib/useQuery';
+import type { ViewProps } from './views/viewProps';
+import { AutoRefreshPicker } from './components/AutoRefreshPicker';
 import { CompareModal } from './components/CompareModal';
-import { OverviewView } from './views/OverviewView';
-import { DashboardsView } from './views/DashboardsView';
-import { PublicDashboardView } from './views/PublicDashboardView';
-import { LoginView } from './views/LoginView';
-import { UsersAuditView } from './views/UsersAuditView';
-import { ProfileView } from './views/ProfileView';
-import { TracesView } from './views/TracesView';
-import { LogsView } from './views/LogsView';
+import { GlobalFilterBar } from './components/GlobalFilterBar';
+import { NAV_ITEMS, Sidebar } from './components/Sidebar';
+import { TopBar } from './components/TopBar';
+import { TraceInspector } from './components/TraceInspector';
+import { ConfirmModal, type Notify, type ToastItem, ToastStack } from './components/UiPrimitives';
+import { AlertsView } from './views/AlertsView';
 import { ApmView } from './views/ApmView';
+import { DashboardsView } from './views/DashboardsView';
 import { DependenciesView } from './views/DependenciesView';
+import { ExceptionsView } from './views/ExceptionsView';
+import { LoginView } from './views/LoginView';
+import { LogsView } from './views/LogsView';
 import { MetricsRuntimeView } from './views/MetricsRuntimeView';
-import { AlertsView, ExceptionsView, SettingsView } from './views/ExceptionsAlertsSettingsViews';
+import { OverviewView } from './views/OverviewView';
+import { ProfileView } from './views/ProfileView';
+import { PublicDashboardView } from './views/PublicDashboardView';
+import { SettingsView } from './views/SettingsView';
+import { TopologyView } from './views/TopologyView';
+import { TracesView } from './views/TracesView';
+import { UsersAuditView } from './views/UsersAuditView';
 
-const VALID_VIEWS: NavViewId[] = [
-  'overview',
-  'dashboards',
-  'logs',
-  'traces',
-  'apm',
-  'dependencies',
-  'metrics',
-  'exceptions',
-  'alerts',
-  'users',
-  'profile',
-  'settings',
-];
+const TOAST_MS = 4000;
+const VIEWS_WITHOUT_FILTERS: NavViewId[] = ['profile', 'settings', 'users'];
 
 const DashboardShell: React.FC = () => {
-  const {
-    t,
-    autoRefreshMs,
-    setAutoRefreshMs,
-    sidebarCollapsed,
-    toggleSidebar,
-  } = usePrefs();
-  const cfg = getBootConfig();
-  const [currentUser, setCurrentUser] = useState<CurrentUserInfo | null>(cfg.currentUser ?? null);
-  const canAccessUsers = Boolean(cfg.userManagementEnabled && currentUser?.role === 'Admin');
-  const canAccessProfile = Boolean(cfg.userManagementEnabled && currentUser);
-  const [activeView, setActiveView] = useState<NavViewId>(() => {
-    try {
-      const v = new URLSearchParams(window.location.search).get('view') as NavViewId | null;
-      if (v && VALID_VIEWS.includes(v)) {
-        if (v === 'users' && !canAccessUsers) return 'overview';
-        if (v === 'profile' && !canAccessProfile) return 'overview';
-        return v;
-      }
-    } catch {
-      // ignore
-    }
-    return 'overview';
-  });
-  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const { t, autoRefreshMs, setAutoRefreshMs } = usePrefs();
+  const [currentUser, setCurrentUser] = useState<CurrentUserInfo | null>(getBootConfig().currentUser ?? null);
+  const role = currentUser?.role;
 
-  const handleUserUpdated = useCallback((updated: CurrentUserInfo) => {
-    setCurrentUser(updated);
-    if (window.__RUNTIMELENS_CONFIG__) {
-      window.__RUNTIMELENS_CONFIG__.currentUser = updated;
-    }
-  }, []);
+  const isAllowed = useCallback(
+    (view: string): view is NavViewId => {
+      if (!(view in NAV_ITEMS)) return false;
+      const { userManagementEnabled } = getBootConfig();
+      if (view === 'users') return Boolean(userManagementEnabled && role === 'Admin');
+      return view !== 'profile' || Boolean(userManagementEnabled && role);
+    },
+    [role]
+  );
 
-  const [filters, setFilters] = useState<GlobalFilterState>(() => {
-    const defaultRange = getDefaultTimeRange();
-    try {
-      const sp = new URLSearchParams(window.location.search);
-      const urlFrom = sp.get('from') || '';
-      const urlTo = sp.get('to') || '';
-      const urlRange = sp.get('range') || (urlFrom && urlTo ? 'custom' : defaultRange);
-      return {
-        range: urlRange,
-        from: urlFrom,
-        to: urlTo,
-        service: sp.get('service') || '',
-        env: sp.get('env') || '',
-        instance: sp.get('instance') || '',
-      };
-    } catch {
-      return {
-        range: defaultRange,
-        from: '',
-        to: '',
-        service: '',
-        env: '',
-        instance: '',
-      };
-    }
-  });
+  const { route, navigate, setFilters, setParams } = useRoute(isAllowed);
+  const { view, filters, params } = route;
+  const isLive = isLiveRange(filters);
 
-  // Keep shareable URL query parameters in sync with active view, time range & facet filters
-  useEffect(() => {
-    try {
-      const sp = new URLSearchParams();
-      if (activeView !== 'overview') sp.set('view', activeView);
-      if (filters.range === 'custom') {
-        if (filters.from) sp.set('from', filters.from);
-        if (filters.to) sp.set('to', filters.to);
-      } else if (filters.range) {
-        sp.set('range', filters.range);
-      }
-      if (filters.service) sp.set('service', filters.service);
-      if (filters.env) sp.set('env', filters.env);
-      if (filters.instance) sp.set('instance', filters.instance);
-      const qs = sp.toString();
-      const nextUrl = qs ? `${window.location.pathname}?${qs}` : window.location.pathname;
-      window.history.replaceState(null, '', nextUrl);
-    } catch {
-      // ignore history errors in sandboxed iframes
-    }
-  }, [activeView, filters]);
+  const [refreshKey, setRefreshKey] = useState(0);
+  const refresh = useCallback(() => setRefreshKey((n) => n + 1), []);
+  const connectionState = useConnectionState();
+  const isLoading = useIsLoading();
 
-  const [traceEndpointFilter, setTraceEndpointFilter] = useState('');
-  const [refreshTick, setRefreshTick] = useState<number>(0);
-  const [isRefreshing, setIsRefreshing] = useState(false);
-  const [connectionState, setConnectionState] = useState<ConnectionState>('connecting');
-  const prevConnRef = useRef<ConnectionState>('connecting');
-
-  const [overview, setOverview] = useState<OverviewResponse | null>(null);
-  const [overviewError, setOverviewError] = useState<string | null>(null);
-  const [overviewLoading, setOverviewLoading] = useState(true);
-  const [settings, setSettings] = useState<SettingsResponse | null>(null);
-  const [settingsError, setSettingsError] = useState<string | null>(null);
-  const [settingsLoading, setSettingsLoading] = useState(true);
-
-  const [inspectTraceId, setInspectTraceId] = useState<string | null>(null);
-  const [comparePair, setComparePair] = useState<[string, string] | null>(null);
-  const [clearModalOpen, setClearModalOpen] = useState(false);
+  const [isMenuOpen, setIsMenuOpen] = useState(false);
+  const [comparedSpans, setComparedSpans] = useState<[string, string] | null>(null);
+  const [isClearOpen, setIsClearOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const nextToastId = useRef(1);
 
-  const notify = useCallback((message: string, tone: 'ok' | 'error' | 'info' = 'info') => {
-    const id = Date.now() + Math.floor(Math.random() * 1000);
-    setToasts((prev) => [...prev, { id, message, tone }]);
-    setTimeout(() => {
-      setToasts((prev) => prev.filter((x) => x.id !== id));
-    }, 3400);
-  }, []);
+  const dismissToast = useCallback((id: number) => setToasts((items) => items.filter((item) => item.id !== id)), []);
+  const notify = useCallback<Notify>(
+    (message, tone = 'info') => {
+      const id = nextToastId.current++;
+      setToasts((items) => [...items.slice(-3), { id, message, tone }]);
+      setTimeout(() => dismissToast(id), TOAST_MS);
+    },
+    [dismissToast]
+  );
 
-  // Real-time global connectivity subscription + lightweight /api/health probe
   useEffect(() => {
-    const unsub = subscribeConnectionState((next) => {
-      const prev = prevConnRef.current;
-      prevConnRef.current = next;
-      setConnectionState(next);
-      if (prev === 'disconnected' && next === 'connected') {
-        setRefreshTick((n) => n + 1);
-      }
-    });
-
-    const probe = () => {
-      if (document.visibilityState === 'hidden') return;
-      void checkBackendHealth();
-    };
-
-    const intervalId = window.setInterval(probe, 10_000);
-    const onFocus = () => probe();
-    const onOnline = () => probe();
-    const onOffline = () => setConnectionState('disconnected');
-
-    window.addEventListener('focus', onFocus);
-    window.addEventListener('online', onOnline);
-    window.addEventListener('offline', onOffline);
-
+    const stop = connection.start(apiUrl('/api/health'));
+    const unsubscribe = connection.onReconnect(refresh);
     return () => {
-      unsub();
-      window.clearInterval(intervalId);
-      window.removeEventListener('focus', onFocus);
-      window.removeEventListener('online', onOnline);
-      window.removeEventListener('offline', onOffline);
+      unsubscribe();
+      stop();
     };
-  }, []);
+  }, [refresh]);
 
-  // Load overview & settings (keeps sidebar alerts badge, dimensions, and auth user live)
   useEffect(() => {
-    const ctrl = new AbortController();
-    setIsRefreshing(true);
-    setOverviewLoading((prev) => prev || !overview);
-    setSettingsLoading((prev) => prev || !settings);
-
-    const ovPromise = apiGet<OverviewResponse>('/api/overview', globalFilterParams(filters), ctrl.signal)
-      .then((ov) => {
-        setOverview(ov);
-        setOverviewError(null);
-      })
-      .catch((err) => {
-        if (!ctrl.signal.aborted && !isAbortError(err)) {
-          setOverviewError(formatApiError(err, 'Failed to load overview'));
-        }
-      })
-      .finally(() => {
-        if (!ctrl.signal.aborted) setOverviewLoading(false);
-      });
-
-    const stPromise = apiGet<SettingsResponse>('/api/settings', undefined, ctrl.signal)
-      .then((st) => {
-        setSettings(st);
-        setSettingsError(null);
-      })
-      .catch((err) => {
-        if (!ctrl.signal.aborted && !isAbortError(err)) {
-          setSettingsError(formatApiError(err, 'Failed to load settings'));
-        }
-      })
-      .finally(() => {
-        if (!ctrl.signal.aborted) setSettingsLoading(false);
-      });
-
-    Promise.all([ovPromise, stPromise]).finally(() => {
-      if (!ctrl.signal.aborted) setIsRefreshing(false);
-    });
-
-    return () => ctrl.abort();
-  }, [filters, refreshTick]);
-
-  // Auto-refresh interval (paused cleanly when modal open or inspecting a completed past 2-date range)
-  useEffect(() => {
-    if (autoRefreshMs <= 0 || inspectTraceId || comparePair) return;
-    if (filters.range === 'custom' && filters.to) {
-      const toMs = new Date(filters.to).getTime();
-      if (!Number.isNaN(toMs) && toMs < Date.now() - 15_000) return;
-    }
+    if (autoRefreshMs <= 0 || !isLive || connectionState === 'disconnected') return;
     const id = setInterval(() => {
-      setRefreshTick((n) => n + 1);
+      if (document.visibilityState === 'visible') refresh();
     }, autoRefreshMs);
-    return () => clearInterval(id);
-  }, [autoRefreshMs, inspectTraceId, comparePair, filters.range, filters.to]);
+    // A tab that was in the background shows current data right away.
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') refresh();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [autoRefreshMs, isLive, connectionState, refresh]);
 
-  const handleNavigate = (view: NavViewId, endpoint?: string) => {
-    if (endpoint) setTraceEndpointFilter(endpoint);
-    setActiveView(view);
-  };
+  useEffect(() => {
+    document.title = `${t(NAV_ITEMS[view].labelKey)} · RuntimeLens`;
+  }, [view, t]);
 
-  const handleConfirmClearAll = async () => {
-    setClearModalOpen(false);
+  const status = useQuery<StatusResponse>('/api/status', globalFilterParams(filters), refreshKey);
+
+  const inspect = useCallback((spanId: string) => setParams({ trace: spanId }, true), [setParams]);
+  const selectRange = useCallback(
+    (from: number, to: number) => setFilters({ ...filters, range: 'custom', from: new Date(from).toISOString(), to: new Date(to).toISOString() }),
+    [setFilters, filters]
+  );
+  const go = useCallback((next: NavViewId, nextParams?: ViewParams, change?: Partial<GlobalFilterState>) => navigate(next, nextParams, change), [navigate]);
+
+  const clearTelemetry = async () => {
+    setIsClearOpen(false);
     try {
       await apiMutate('POST', '/api/clear');
-      notify(t('ClearedMsg'), 'info');
-      setRefreshTick((n) => n + 1);
-    } catch (e) {
-      notify(e instanceof Error ? e.message : 'Clear failed', 'error');
+      notify(t('ClearedMsg'), 'ok');
+      refresh();
+    } catch (error) {
+      notify(formatApiError(error, t('RequestFailed')), 'error');
+    }
+  };
+
+  const viewProps: ViewProps = useMemo(
+    () => ({ filters, refreshKey, params, setParams, navigate: go, inspect, selectRange, notify, refresh }),
+    [filters, refreshKey, params, setParams, go, inspect, selectRange, notify, refresh]
+  );
+
+  const renderView = () => {
+    switch (view) {
+      case 'topology':
+        return <TopologyView {...viewProps} />;
+      case 'dashboards':
+        return <DashboardsView {...viewProps} />;
+      case 'traces':
+        return <TracesView {...viewProps} categories={status.data?.dimensions.categories ?? []} onCompare={(a, b) => setComparedSpans([a, b])} />;
+      case 'logs':
+        return <LogsView {...viewProps} />;
+      case 'apm':
+        return <ApmView {...viewProps} />;
+      case 'dependencies':
+        return <DependenciesView {...viewProps} />;
+      case 'metrics':
+        return <MetricsRuntimeView {...viewProps} />;
+      case 'exceptions':
+        return <ExceptionsView {...viewProps} />;
+      case 'alerts':
+        return <AlertsView {...viewProps} />;
+      case 'users':
+        return <UsersAuditView {...viewProps} />;
+      case 'profile':
+        return currentUser ? (
+          <ProfileView
+            currentUser={currentUser}
+            onUserUpdated={(user) => {
+              setCurrentUser(user);
+              updateCurrentUser(user);
+            }}
+            onNotify={notify}
+          />
+        ) : null;
+      case 'settings':
+        return <SettingsView refreshKey={refreshKey} onClear={() => setIsClearOpen(true)} />;
+      default:
+        return <OverviewView {...viewProps} />;
     }
   };
 
   return (
     <div className="flex min-h-screen bg-surface-0 text-ink-primary">
-      <Sidebar
-        activeView={activeView}
-        onSelectView={setActiveView}
-        collapsed={sidebarCollapsed}
-        onToggleCollapse={toggleSidebar}
-        mobileOpen={mobileMenuOpen}
-        onCloseMobile={() => setMobileMenuOpen(false)}
-        activeAlerts={overview?.activeAlerts ?? 0}
-        storageMode={overview?.runtime?.storageMode}
-        currentUser={currentUser}
-      />
+      <Sidebar activeView={view} onSelect={(next) => navigate(next)} isAllowed={isAllowed} mobileOpen={isMenuOpen} onCloseMobile={() => setIsMenuOpen(false)} status={status.data} currentUser={currentUser} />
 
       <div className="flex min-w-0 flex-1 flex-col">
-        <TopBar
-          activeView={activeView}
-          filters={filters}
-          onChangeFilters={setFilters}
-          autoRefreshMs={autoRefreshMs}
-          onChangeAutoRefreshMs={setAutoRefreshMs}
-          isRefreshing={isRefreshing}
-          onManualRefresh={() => setRefreshTick((n) => n + 1)}
-          connectionState={connectionState}
-          onOpenMobileMenu={() => setMobileMenuOpen(true)}
-          authenticatedUser={settings?.security?.authenticatedUser}
-          currentUser={currentUser}
-        />
-
-        {connectionState === 'disconnected' && (
-          <div
-            role="alert"
-            className="border-b border-rose-500/35 bg-rose-500/10 px-4 py-2 lg:px-5"
-          >
-            <div className="mx-auto flex max-w-[1920px] flex-wrap items-center justify-between gap-2 text-xs">
-              <div className="flex items-center gap-2 text-rose-700 dark:text-rose-300">
-                <WifiOff className="h-3.5 w-3.5 shrink-0" />
-                <span className="font-semibold">{t('OfflineBannerTitle')}</span>
-                <span className="hidden sm:inline text-rose-700/80 dark:text-rose-300/80">
-                  — {t('OfflineBannerDesc')}
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  void checkBackendHealth();
-                  setRefreshTick((n) => n + 1);
-                }}
-                className="rl-btn h-7 border-rose-500/40 bg-rose-500/15 px-2.5 text-[11px] font-semibold text-rose-700 dark:text-rose-200 hover:bg-rose-500/25"
-              >
-                <RefreshCw className="h-3 w-3" />
-                {t('Retry')}
-              </button>
-            </div>
-          </div>
+        <TopBar activeView={view} isLive={isLive && autoRefreshMs > 0} onOpenMenu={() => setIsMenuOpen(true)} currentUser={currentUser} />
+        {!VIEWS_WITHOUT_FILTERS.includes(view) && (
+          <GlobalFilterBar filters={filters} onChange={setFilters} dimensions={status.data?.dimensions ?? null}>
+            <AutoRefreshPicker valueMs={autoRefreshMs} isPaused={!isLive} isRefreshing={isLoading} onChange={setAutoRefreshMs} onRefresh={refresh} />
+          </GlobalFilterBar>
         )}
 
-        <GlobalFilterBar
-          filters={filters}
-          onChangeFilters={setFilters}
-          overview={overview}
-          currentUser={currentUser}
-        />
-
-        <main className="flex-1 p-4 lg:p-5 max-w-[1920px] w-full mx-auto">
-          {activeView === 'overview' && (
-            <OverviewView
-              data={overview}
-              loading={overviewLoading}
-              error={overviewError}
-              onRetry={() => setRefreshTick((n) => n + 1)}
-              onInspectTrace={setInspectTraceId}
-              onNavigate={handleNavigate}
-            />
-          )}
-
-          {activeView === 'dashboards' && (
-            <DashboardsView
-              filters={filters}
-              refreshTick={refreshTick}
-              onInspectTrace={setInspectTraceId}
-              onNotify={notify}
-            />
-          )}
-
-          {activeView === 'traces' && (
-            <TracesView
-              filters={filters}
-              initialEndpointFilter={traceEndpointFilter}
-              onClearEndpointFilter={() => setTraceEndpointFilter('')}
-              refreshTick={refreshTick}
-              onInspectTrace={setInspectTraceId}
-              onCompare={(a, b) => setComparePair([a, b])}
-              onRequestClearAll={() => setClearModalOpen(true)}
-              onNotify={notify}
-            />
-          )}
-
-          {activeView === 'logs' && (
-            <LogsView
-              filters={filters}
-              refreshTick={refreshTick}
-              onInspectTrace={setInspectTraceId}
-            />
-          )}
-
-          {activeView === 'apm' && (
-            <ApmView
-              filters={filters}
-              refreshTick={refreshTick}
-              onDrillDownEndpoint={(ep) => handleNavigate('traces', ep)}
-            />
-          )}
-
-          {activeView === 'dependencies' && (
-            <DependenciesView
-              filters={filters}
-              refreshTick={refreshTick}
-              onInspectTrace={setInspectTraceId}
-            />
-          )}
-
-          {activeView === 'metrics' && (
-            <MetricsRuntimeView filters={filters} refreshTick={refreshTick} />
-          )}
-
-          {activeView === 'exceptions' && (
-            <ExceptionsView
-              filters={filters}
-              refreshTick={refreshTick}
-              onInspectTrace={setInspectTraceId}
-            />
-          )}
-
-          {activeView === 'alerts' && (
-            <AlertsView
-              filters={filters}
-              refreshTick={refreshTick}
-              onInspectTrace={setInspectTraceId}
-              onNotify={notify}
-              onAlertsChanged={() => setRefreshTick((n) => n + 1)}
-            />
-          )}
-
-          {activeView === 'users' && canAccessUsers && (
-            <UsersAuditView
-              filters={filters}
-              refreshTick={refreshTick}
-              onNotify={notify}
-            />
-          )}
-
-          {activeView === 'profile' && canAccessProfile && currentUser && (
-            <ProfileView
-              currentUser={currentUser}
-              onUserUpdated={handleUserUpdated}
-              onNotify={notify}
-            />
-          )}
-
-          {activeView === 'settings' && (
-            <SettingsView
-              settings={settings}
-              loading={settingsLoading}
-              error={settingsError}
-              onRetry={() => setRefreshTick((n) => n + 1)}
-              onRequestClearAll={() => setClearModalOpen(true)}
-            />
-          )}
+        <main className="w-full flex-1 p-4 lg:p-6">
+          <DashboardErrorBoundary key={view}>{renderView()}</DashboardErrorBoundary>
         </main>
       </div>
 
-      {/* Modals & Notifications */}
-      <TraceInspectorModal
-        traceId={inspectTraceId}
-        onClose={() => setInspectTraceId(null)}
-        onNotify={notify}
-      />
-
-      <CompareModal
-        baseId={comparePair?.[0] ?? null}
-        targetId={comparePair?.[1] ?? null}
-        onClose={() => setComparePair(null)}
-      />
-
+      {connectionState === 'disconnected' && <OfflineNotice />}
+      <TraceInspector spanId={params.trace ?? ''} onClose={() => setParams({ trace: '' })} navigate={go} notify={notify} />
+      <CompareModal pair={comparedSpans} onClose={() => setComparedSpans(null)} onInspect={inspect} />
       <ConfirmModal
-        open={clearModalOpen}
+        open={isClearOpen}
         title={t('ClearAll')}
         message={t('ClearConfirm')}
         confirmLabel={t('ClearAll')}
         cancelLabel={t('Cancel')}
         danger
-        onConfirm={handleConfirmClearAll}
-        onCancel={() => setClearModalOpen(false)}
+        onConfirm={() => void clearTelemetry()}
+        onCancel={() => setIsClearOpen(false)}
       />
-
-      <ToastStack
-        toasts={toasts}
-        onDismiss={(id) => setToasts((prev) => prev.filter((x) => x.id !== id))}
-      />
+      <ToastStack toasts={toasts} onDismiss={dismissToast} />
     </div>
   );
 };
 
-class DashboardErrorBoundary extends React.Component<
-  { children: React.ReactNode },
-  { hasError: boolean; message: string }
-> {
-  constructor(props: { children: React.ReactNode }) {
-    super(props);
-    this.state = { hasError: false, message: '' };
-  }
+/** Floats above the page, so losing the connection does not move the content. */
+const OfflineNotice: React.FC = () => {
+  const { t } = usePrefs();
+  const [isChecking, setIsChecking] = useState(false);
+  const check = async () => {
+    setIsChecking(true);
+    await connection.probe();
+    setIsChecking(false);
+  };
+  return (
+    <div role="alert" className="rl-popover-in fixed inset-x-4 bottom-4 z-[65] mx-auto flex max-w-xl items-center gap-3 rounded-xl border border-crit/40 bg-surface-1 px-4 py-3 shadow-elevated">
+      <WifiOff className="h-4 w-4 shrink-0 text-crit-ink" />
+      <div className="min-w-0 flex-1 text-xs">
+        <div className="font-semibold text-ink-primary">{t('OfflineBannerTitle')}</div>
+        <div className="mt-0.5 text-ink-secondary">{t('OfflineBannerDesc')}</div>
+      </div>
+      <button type="button" onClick={() => void check()} disabled={isChecking} className="rl-btn">
+        <RefreshCw className={`h-3.5 w-3.5 ${isChecking ? 'animate-spin' : ''}`} />
+        {t('Retry')}
+      </button>
+    </div>
+  );
+};
 
-  static getDerivedStateFromError(error: Error) {
-    return { hasError: true, message: error?.message || 'Render error' };
+const RenderFailure: React.FC<{ message: string; onRetry: () => void }> = ({ message, onRetry }) => {
+  const { t } = usePrefs();
+  return (
+    <div role="alert" className="rl-panel mx-auto mt-10 flex max-w-lg flex-col items-center gap-3 p-8 text-center">
+      <AlertCircle className="h-6 w-6 text-crit-ink" />
+      <div className="text-sm font-semibold text-ink-primary">{t('UnexpectedError')}</div>
+      <div className="max-w-full font-mono text-2xs break-words text-ink-muted">{message}</div>
+      <button type="button" className="rl-btn-primary" onClick={onRetry}>
+        {t('Retry')}
+      </button>
+    </div>
+  );
+};
+
+/** An error in one view must not take down navigation and the other views. */
+class DashboardErrorBoundary extends React.Component<{ children: React.ReactNode }, { message: string | null }> {
+  state = { message: null as string | null };
+
+  static getDerivedStateFromError(error: unknown) {
+    return { message: error instanceof Error ? error.message : String(error) };
   }
 
   render() {
-    if (this.state.hasError) {
-      return (
-        <div className="flex min-h-screen items-center justify-center bg-surface-0 p-6">
-          <div className="rl-panel max-w-md p-6 text-center space-y-3">
-            <div className="text-sm font-semibold text-rose-600 dark:text-rose-400">
-              RuntimeLens UI Error
-            </div>
-            <div className="font-mono text-xs text-ink-secondary break-words">{this.state.message}</div>
-            <button
-              type="button"
-              className="rl-btn-primary"
-              onClick={() => this.setState({ hasError: false, message: '' })}
-            >
-              Retry
-            </button>
-          </div>
-        </div>
-      );
-    }
-    return this.props.children;
+    return this.state.message === null ? this.props.children : <RenderFailure message={this.state.message} onRetry={() => this.setState({ message: null })} />;
   }
 }
 
-export const App: React.FC = () => {
-  const cfg = getBootConfig();
-  const isPublic = Boolean(cfg.publicMode && cfg.publicToken);
-  const isLogin = Boolean(cfg.loginMode && cfg.userManagementEnabled && !isPublic);
-  return (
-    <AppPreferencesProvider>
-      <DashboardErrorBoundary>
-        {isPublic ? (
-          <PublicDashboardView token={cfg.publicToken!} />
-        ) : isLogin ? (
-          <LoginView />
-        ) : (
-          <DashboardShell />
-        )}
-      </DashboardErrorBoundary>
-    </AppPreferencesProvider>
-  );
+const Root: React.FC = () => {
+  const { publicMode, publicToken, loginMode, userManagementEnabled } = getBootConfig();
+  if (publicMode && publicToken) return <PublicDashboardView token={publicToken} />;
+  if (loginMode && userManagementEnabled) return <LoginView />;
+  return <DashboardShell />;
 };
+
+export const App: React.FC = () => (
+  <AppPreferencesProvider>
+    <DashboardErrorBoundary>
+      <Root />
+    </DashboardErrorBoundary>
+  </AppPreferencesProvider>
+);
 
 export default App;

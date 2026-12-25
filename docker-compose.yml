@@ -12,18 +12,22 @@ services:
       RuntimeLens__ServiceName: "${RUNTIMELENS_SERVICE_NAME:-RuntimeLens-Hub}"
       RuntimeLens__DataPath: "/data/runtimelens.db"
       RuntimeLens__DashboardPrefix: "${RUNTIMELENS_DASHBOARD_PREFIX:-/runtimelens}"
-      RuntimeLens__DefaultLanguage: "${RUNTIMELENS_DEFAULT_LANGUAGE:-en}"
+      # Languages of the menu, for example "tr,en". A single language hides the menu.
+      RuntimeLens__Languages: "${RUNTIMELENS_LANGUAGES:-en,tr,de,fr,ar}"
+      RuntimeLens__DefaultLanguage: "${RUNTIMELENS_DEFAULT_LANGUAGE:-}"
       RuntimeLens__DefaultTheme: "${RUNTIMELENS_DEFAULT_THEME:-dark}"
       RuntimeLens__DefaultTimeRange: "${RUNTIMELENS_DEFAULT_TIME_RANGE:-15m}"
       # Authentication, Root Admin & ALTCHA PoW
       RuntimeLens__AuthEnabled: "${RUNTIMELENS_AUTH_ENABLED:-true}"
       RuntimeLens__AdminUsername: "${RUNTIMELENS_ADMIN_USERNAME:-admin}"
-      RuntimeLens__AdminPassword: "${RUNTIMELENS_ADMIN_PASSWORD:-ChangeMe!RuntimeLens2026}"
+      RuntimeLens__AdminPassword: "${RUNTIMELENS_ADMIN_PASSWORD:?Set RUNTIMELENS_ADMIN_PASSWORD in .env}"
       RuntimeLens__SessionSigningKey: "${RUNTIMELENS_SESSION_SIGNING_KEY:-}"
       RuntimeLens__RequireAltcha: "${RUNTIMELENS_REQUIRE_ALTCHA:-true}"
+      # Reverse proxy whose X-Forwarded-For and X-Forwarded-Proto headers are accepted
+      RuntimeLens__TrustedProxies: "${RUNTIMELENS_TRUSTED_PROXIES:-}"
       # Multi-service batch ingestion endpoint
       RuntimeLens__IngestRoute: "${RUNTIMELENS_INGEST_ROUTE:-/runtimelens/ingest}"
-      RuntimeLens__IngestApiKey: "${RUNTIMELENS_INGEST_API_KEY:-ChangeMe-Ingest-Key-2026}"
+      RuntimeLens__IngestApiKey: "${RUNTIMELENS_INGEST_API_KEY:?Set RUNTIMELENS_INGEST_API_KEY in .env}"
       RuntimeLens__IngestMaxPayloadMb: "${RUNTIMELENS_INGEST_MAX_PAYLOAD_MB:-4}"
       # Storage retention (whichever comes first; 0 = unlimited)
       RuntimeLens__RetentionDays: "${RUNTIMELENS_RETENTION_DAYS:-30}"
@@ -32,6 +36,16 @@ services:
       RuntimeLens__PublicDashboardsEnabled: "${RUNTIMELENS_PUBLIC_DASHBOARDS_ENABLED:-true}"
     volumes:
       - runtimelens_data:/data
+    # The collector does not run as root and needs no Linux capabilities
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
 volumes:
   runtimelens_data:

@@ -21,6 +21,16 @@ public sealed class DashboardRateLimiter
         _maxPerMinute = Math.Max(1, maxPerMinute);
     }
 
+    /// <summary>Whether <see cref="Allow"/> would refuse the client now. Does not count as a request.</summary>
+    internal bool IsExhausted(string clientKey)
+    {
+        if (!_buckets.TryGetValue(clientKey, out var bucket)) return false;
+        lock (bucket)
+        {
+            return bucket.Count >= _maxPerMinute && DateTime.UtcNow.Ticks - bucket.WindowStartTick < TimeSpan.TicksPerMinute;
+        }
+    }
+
     public bool Allow(string clientKey)
     {
         if (string.IsNullOrEmpty(clientKey)) clientKey = "unknown";

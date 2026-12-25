@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFrameworks>net10.0;net11.0</TargetFrameworks>
     <RootNamespace>RuntimeLens.UnitTests</RootNamespace>
   </PropertyGroup>
 
@@ -20,8 +20,12 @@
     <ProjectReference Include="..\..\src\RuntimeLens.Abstractions\RuntimeLens.Abstractions.csproj" />
     <ProjectReference Include="..\..\src\RuntimeLens\RuntimeLens.csproj" />
     <ProjectReference Include="..\..\src\RuntimeLens.Storage.SQLite\RuntimeLens.Storage.SQLite.csproj" />
+    <ProjectReference Include="..\..\src\RuntimeLens.Storage.PostgreSql\RuntimeLens.Storage.PostgreSql.csproj" />
+    <ProjectReference Include="..\..\src\RuntimeLens.Storage.SqlServer\RuntimeLens.Storage.SqlServer.csproj" />
+    <ProjectReference Include="..\..\src\RuntimeLens.Storage.Oracle\RuntimeLens.Storage.Oracle.csproj" />
     <ProjectReference Include="..\..\src\RuntimeLens.Integrations.EntityFrameworkCore\RuntimeLens.Integrations.EntityFrameworkCore.csproj" />
     <ProjectReference Include="..\..\src\RuntimeLens.Integrations.Redis\RuntimeLens.Integrations.Redis.csproj" />
+    <ProjectReference Include="..\..\src\RuntimeLens.Integrations.Kafka\RuntimeLens.Integrations.Kafka.csproj" />
     <ProjectReference Include="..\..\src\RuntimeLens.OpenTelemetry\RuntimeLens.OpenTelemetry.csproj" />
   </ItemGroup>
 

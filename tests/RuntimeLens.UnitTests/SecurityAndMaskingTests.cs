@@ -65,8 +65,7 @@ public class SecurityAndMaskingTests
             });
         }
 
-        await engine.FlushAsync(TimeSpan.FromSeconds(2), ct);
-        await Task.Delay(100, ct);
+        await engine.FlushAsync(TimeSpan.FromSeconds(10), ct);
 
         var traces = await engine.Storage.GetTracesAsync(10, cancellationToken: ct);
         traces.Should().ContainSingle();

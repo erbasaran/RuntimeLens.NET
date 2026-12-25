@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Json;
 using AwesomeAssertions;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.TestHost;
@@ -46,6 +47,7 @@ public class NotificationsAndHealthIntegrationTests
                             opts.EnableRuntimeMetrics = false;
                         });
                         services.AddRuntimeLensSqliteStorage(dbPath);
+                        services.AddDataProtection().UseEphemeralDataProtectionProvider();
                         services.AddRuntimeLensDashboard(opts =>
                         {
                             opts.RoutePrefix = "/runtimelens";

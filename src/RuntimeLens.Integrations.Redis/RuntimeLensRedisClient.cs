@@ -1,6 +1,6 @@
-using System.Net;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
 using RuntimeLens.Abstractions;
 using RuntimeLens.Abstractions.Models;
@@ -63,65 +63,66 @@ public sealed class RuntimeLensRedisClient
     {
         if (operation is null) throw new ArgumentNullException(nameof(operation));
 
-        var coreEngine = _engine as RuntimeLensEngine;
-        if (coreEngine != null && !coreEngine.Options.EnableRedisTracking)
+        if (_engine is not RuntimeLensEngine core || !core.Options.EnableRedisTracking || !core.CanCaptureDependency())
         {
             return await operation().ConfigureAwait(false);
         }
 
-        var safeCmd = string.IsNullOrWhiteSpace(commandName) ? "REDIS" : commandName.Trim().ToUpperInvariant();
-        var safeKey = _options.CaptureKeyNames && !string.IsNullOrEmpty(key)
-            ? RuntimeHelper.Truncate(coreEngine != null ? coreEngine.Masker.MaskText(key) : key, _options.MaxKeyLength)
-            : string.Empty;
+        var command = string.IsNullOrWhiteSpace(commandName) ? "REDIS" : commandName.Trim().ToUpperInvariant();
+        var context = core.ResolveDependencyContext(TelemetrySpanKind.Client);
+        var startUtc = DateTime.UtcNow;
+        var startTimestamp = RuntimeHelper.GetTimestamp();
+        Exception? exception = null;
 
+        // The profiler would report the same command without its key and outcome.
         using var suppress = RuntimeLensActivityContext.SuppressRedisDiagnosticListener();
-        using var scope = _engine.StartScope($"REDIS {safeCmd}", category: "REDIS");
-
-        scope.AddTag("redis.command", safeCmd);
-        scope.AddTag("dependency.type", "REDIS");
-        if (!string.IsNullOrEmpty(safeKey)) scope.AddTag("redis.key", safeKey);
-        if (!string.IsNullOrEmpty(_safeEndpoint)) scope.AddTag("redis.endpoint", _safeEndpoint);
-
-        var startTs = RuntimeHelper.GetTimestamp();
-        Exception? capturedEx = null;
-
         try
         {
             return await operation().ConfigureAwait(false);
         }
         catch (Exception ex)
         {
-            capturedEx = ex;
-            scope.TrackException(ex);
+            exception = ex;
             throw;
         }
         finally
         {
-            var elapsedMs = RuntimeHelper.GetElapsedMilliseconds(startTs);
-            var isTimeout = capturedEx is RedisTimeoutException or TimeoutException;
+            Record(core, context, command, key, startUtc, RuntimeHelper.GetElapsedMilliseconds(startTimestamp), exception);
+        }
+    }
 
-            if (elapsedMs >= _options.SlowCommandThresholdMs)
+    private void Record(RuntimeLensEngine core, DependencyContext context, string command, string? key, DateTime startUtc, double durationMs, Exception? exception)
+    {
+        try
+        {
+            // Values are masked on the telemetry worker. The key keeps extra length so that masking sees secrets at the cut.
+            var span = new TraceSnapshot
             {
-                scope.AddTag("redis.slow", "true");
-            }
-
-            if (scope is RuntimeLensScope rlScope)
-            {
-                rlScope.SetExplicitDuration(elapsedMs);
-                rlScope.SetRedisDetails(new RedisDiagnosticInfo
+                OperationName = "REDIS " + command,
+                Category = TelemetryCategories.Redis,
+                Kind = TelemetrySpanKind.Client,
+                StartTimestampUtc = startUtc,
+                DurationMs = durationMs,
+                Exception = exception != null ? DiagnosticExceptionInfo.FromException(exception) : null,
+                RedisDetails = new RedisDiagnosticInfo
                 {
-                    Command = safeCmd,
-                    Key = safeKey,
+                    Command = command,
+                    Key = _options.CaptureKeyNames && !string.IsNullOrEmpty(key) ? RuntimeHelper.Truncate(core.Masker.MaskText(key!), _options.MaxKeyLength) : string.Empty,
                     Endpoint = _safeEndpoint,
-                    DurationMs = elapsedMs,
-                    IsSuccess = capturedEx is null,
-                    IsTimeout = isTimeout,
-                    ErrorMessage = capturedEx?.Message ?? string.Empty
-                });
-            }
+                    DurationMs = durationMs,
+                    IsSuccess = exception is null,
+                    IsTimeout = exception is TimeoutException,
+                    ErrorMessage = exception?.Message ?? string.Empty
+                }
+            };
+            if (durationMs >= _options.SlowCommandThresholdMs) span.Tags.Add(new DiagnosticTag("redis.slow", "true"));
 
-            _engine.Metrics.Counter("redis.commands", "count").Increment(1.0, new KeyValuePair<string, string>("command", safeCmd));
-            _engine.Metrics.Histogram("redis.duration", "ms").Record(Math.Round(elapsedMs, 2), new KeyValuePair<string, string>("command", safeCmd));
+            core.CaptureDependency(span, context);
+            RedisTelemetry.RecordMetrics(core, command, durationMs);
+        }
+        catch
+        {
+            // Never affect the application
         }
     }
 
@@ -136,12 +137,7 @@ public sealed class RuntimeLensRedisClient
             var endpoints = multiplexer.GetEndPoints(configuredOnly: true);
             if (endpoints.Length == 0) return string.Empty;
 
-            return endpoints[0] switch
-            {
-                DnsEndPoint dns => $"{dns.Host}:{dns.Port}",
-                IPEndPoint ip => $"{ip.Address}:{ip.Port}",
-                _ => endpoints[0].ToString() ?? string.Empty
-            };
+            return RuntimeLensRedisProfiler.FormatEndpoint(endpoints[0]);
         }
         catch
         {
@@ -152,32 +148,95 @@ public sealed class RuntimeLensRedisClient
 
 public static class RuntimeLensRedisExtensions
 {
+    /// <summary>
+    /// Records every command of the registered <see cref="IConnectionMultiplexer"/> services (keyed registrations included)
+    /// and registers <see cref="RuntimeLensRedisClient"/>. The order relative to the connection registration does not matter.
+    /// </summary>
     public static IServiceCollection AddRuntimeLensRedis(
         this IServiceCollection services,
         Action<RedisInstrumentationOptions>? configure = null)
     {
         if (services is null) throw new ArgumentNullException(nameof(services));
-        var opts = new RedisInstrumentationOptions();
-        configure?.Invoke(opts);
 
-        services.Configure<RedisInstrumentationOptions>(o =>
-        {
-            o.SlowCommandThresholdMs = opts.SlowCommandThresholdMs;
-            o.CaptureKeyNames = opts.CaptureKeyNames;
-            o.MaxKeyLength = opts.MaxKeyLength;
-        });
+        var options = services.AddOptions<RedisInstrumentationOptions>();
+        if (configure != null) options.Configure(configure);
 
-        services.TryAddSingleton(sp =>
-        {
-            var mux = sp.GetRequiredService<IConnectionMultiplexer>();
-            var lens = sp.GetRequiredService<IRuntimeLens>();
-            var resolved = sp.GetService<IOptions<RedisInstrumentationOptions>>()?.Value ?? opts;
-            return new RuntimeLensRedisClient(mux.GetDatabase(), lens, resolved);
-        });
-
+        services.TryAddSingleton(sp => new RuntimeLensRedisProfiler(sp.GetRequiredService<IRuntimeLens>(), sp.GetRequiredService<IOptions<RedisInstrumentationOptions>>().Value));
+        services.TryAddSingleton(sp => new RuntimeLensRedisClient(
+            sp.GetRequiredService<IConnectionMultiplexer>().GetDatabase(),
+            sp.GetRequiredService<IRuntimeLens>(),
+            sp.GetRequiredService<IOptions<RedisInstrumentationOptions>>().Value));
+        services.TryAddEnumerable(ServiceDescriptor.Singleton<IHostedService, RedisProfilerActivator>(sp =>
+            new RedisProfilerActivator(sp, services, sp.GetRequiredService<RuntimeLensRedisProfiler>())));
         return services;
     }
 
     public static RuntimeLensRedisClient WithRuntimeLens(this IDatabase database, IRuntimeLens runtimeLens, RedisInstrumentationOptions? options = null)
         => new(database, runtimeLens, options);
+}
+
+/// <summary>
+/// Attaches the profiler to registered connections once the host starts. Connections are resolved in the background so that an
+/// unreachable Redis server never delays or prevents application startup.
+/// </summary>
+internal sealed class RedisProfilerActivator : IHostedService
+{
+    private static readonly TimeSpan MaxRetryDelay = TimeSpan.FromMinutes(1);
+
+    private readonly IServiceProvider _provider;
+    private readonly IServiceCollection _services;
+    private readonly RuntimeLensRedisProfiler _profiler;
+    private readonly CancellationTokenSource _stopping = new();
+
+    public RedisProfilerActivator(IServiceProvider provider, IServiceCollection services, RuntimeLensRedisProfiler profiler)
+    {
+        _provider = provider;
+        _services = services;
+        _profiler = profiler;
+    }
+
+    public Task StartAsync(CancellationToken cancellationToken)
+    {
+        foreach (var descriptor in _services.Where(static d => d.ServiceType == typeof(IConnectionMultiplexer) || d.ServiceType == typeof(ConnectionMultiplexer)).ToArray())
+        {
+            var instance = descriptor.IsKeyedService ? descriptor.KeyedImplementationInstance : descriptor.ImplementationInstance;
+            if (instance is IConnectionMultiplexer multiplexer) _profiler.Attach(multiplexer);
+            else if (descriptor.Lifetime == ServiceLifetime.Singleton) _ = Task.Run(() => AttachAsync(descriptor), CancellationToken.None);
+        }
+        return Task.CompletedTask;
+    }
+
+    private async Task AttachAsync(ServiceDescriptor descriptor)
+    {
+        var delay = TimeSpan.FromSeconds(2);
+        while (!_stopping.IsCancellationRequested)
+        {
+            try
+            {
+                var service = descriptor.IsKeyedService
+                    ? (_provider as IKeyedServiceProvider)?.GetKeyedService(descriptor.ServiceType, descriptor.ServiceKey)
+                    : _provider.GetService(descriptor.ServiceType);
+                if (service is IConnectionMultiplexer multiplexer) _profiler.Attach(multiplexer);
+                return;
+            }
+            catch (ObjectDisposedException)
+            {
+                return;
+            }
+            catch
+            {
+                // The server is not reachable yet
+            }
+
+            try { await Task.Delay(delay, _stopping.Token).ConfigureAwait(false); }
+            catch (OperationCanceledException) { return; }
+            delay = delay + delay > MaxRetryDelay ? MaxRetryDelay : delay + delay;
+        }
+    }
+
+    public Task StopAsync(CancellationToken cancellationToken)
+    {
+        _stopping.Cancel();
+        return Task.CompletedTask;
+    }
 }

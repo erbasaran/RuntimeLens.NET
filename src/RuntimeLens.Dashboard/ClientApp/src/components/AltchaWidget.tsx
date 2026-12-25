@@ -20,6 +20,14 @@ interface AltchaWidgetProps {
 
 export type VerificationState = 'idle' | 'verifying' | 'verified' | 'error' | 'rate_limited';
 
+const LABELS: Record<VerificationState, string> = {
+  idle: 'SecurityCheckIdle',
+  verifying: 'SecurityCheckVerifying',
+  verified: 'SecurityCheckVerified',
+  error: 'SecurityCheckError',
+  rate_limited: 'SecurityCheckRateLimited',
+};
+
 // Compact FIPS 180-4 SHA-256 fallback for plain HTTP internal LAN deployments where window.crypto.subtle is unavailable
 const SHA256_K = new Uint32Array([
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -255,99 +263,32 @@ export const AltchaWidget = forwardRef<AltchaWidgetHandle, AltchaWidgetProps>(
       [verify, reset]
     );
 
-    const handleCardClick = () => {
-      if (disabled || status === 'verifying' || status === 'verified') return;
-      void verify();
-    };
-
-    const isClickable = !disabled && status !== 'verifying' && status !== 'verified';
-
-    const cardClasses =
-      status === 'verified'
-        ? 'border-emerald-500/40 bg-emerald-500/[0.07]'
-        : status === 'error' || status === 'rate_limited'
-          ? 'border-rose-500/40 bg-rose-500/[0.06] hover:border-rose-500/60'
-          : status === 'verifying'
-            ? 'border-brand/50 bg-brand-soft/40'
-            : 'border-borderc-strong bg-surface-2/80 hover:border-brand/60 hover:bg-surface-2';
+    const hasFailed = status === 'error' || status === 'rate_limited';
+    const isDone = status === 'verified';
+    const surface = isDone ? 'border-ok/40 bg-ok/5' : hasFailed ? 'border-crit/40 bg-crit/5' : status === 'verifying' ? 'border-brand/50 bg-brand-soft' : 'border-borderc-strong bg-surface-2 hover:border-brand/60';
+    const marker = isDone ? 'border-ok bg-ok text-white' : hasFailed ? 'border-crit/60 bg-crit/10 text-crit-ink' : status === 'verifying' ? 'border-brand/50 text-brand' : 'border-borderc-strong bg-surface-1';
 
     return (
       <button
         type="button"
-        onClick={handleCardClick}
+        onClick={() => {
+          if (status !== 'verifying' && !isDone) void verify();
+        }}
         disabled={disabled}
         aria-live="polite"
         aria-busy={status === 'verifying'}
-        className={`group relative flex w-full items-center justify-between gap-3 overflow-hidden rounded-xl border px-3.5 py-3 text-start transition-all focus:outline-none focus:ring-2 focus:ring-brand/25 ${cardClasses} ${
-          isClickable ? 'cursor-pointer active:scale-[0.995]' : 'cursor-default'
-        }`}
+        className={`flex w-full items-center gap-3 rounded-xl border px-3.5 py-3 text-start transition-colors ${surface}`}
       >
-        <div className="flex min-w-0 items-center gap-3">
-          {/* Interactive status checkbox indicator */}
-          <div
-            className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md border transition-all ${
-              status === 'verified'
-                ? 'border-emerald-500 bg-emerald-500 text-white shadow-sm'
-                : status === 'verifying'
-                  ? 'border-brand/50 bg-brand-soft text-brand'
-                  : status === 'error' || status === 'rate_limited'
-                    ? 'border-rose-500/60 bg-rose-500/10 text-rose-500'
-                    : 'border-borderc-strong bg-surface-1 group-hover:border-brand'
-            }`}
-          >
-            {status === 'verifying' && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-            {status === 'verified' && <Check className="h-3.5 w-3.5 stroke-[3]" />}
-            {(status === 'error' || status === 'rate_limited') && <AlertCircle className="h-3.5 w-3.5" />}
-          </div>
-
-          {/* Crisp unbranded status labels */}
-          <div className="min-w-0">
-            <div
-              className={`truncate text-xs font-semibold ${
-                status === 'verified'
-                  ? 'text-emerald-700 dark:text-emerald-400'
-                  : status === 'error' || status === 'rate_limited'
-                    ? 'text-rose-700 dark:text-rose-400'
-                    : 'text-ink-primary'
-              }`}
-            >
-              {status === 'idle' && t('SecurityCheckIdle')}
-              {status === 'verifying' && t('SecurityCheckVerifying')}
-              {status === 'verified' && t('SecurityCheckVerified')}
-              {status === 'error' && t('SecurityCheckError')}
-              {status === 'rate_limited' && t('SecurityCheckRateLimited')}
-            </div>
-            {status === 'idle' && (
-              <div className="mt-0.5 truncate text-[11px] text-ink-muted">
-                {t('SecurityCheckSubIdle')}
-              </div>
-            )}
-          </div>
-        </div>
-
-        {/* Pure shield icon — zero third-party branding */}
-        <div className="shrink-0">
-          {status === 'verified' ? (
-            <ShieldCheck className="h-5 w-5 text-emerald-600 dark:text-emerald-400" />
-          ) : (
-            <Shield
-              className={`h-5 w-5 transition-colors ${
-                status === 'verifying'
-                  ? 'text-brand animate-pulse'
-                  : status === 'error' || status === 'rate_limited'
-                    ? 'text-rose-500'
-                    : 'text-ink-muted group-hover:text-brand'
-              }`}
-            />
-          )}
-        </div>
-
-        {/* Subtle progress bar while solving PoW */}
-        {status === 'verifying' && (
-          <div className="absolute bottom-0 start-0 end-0 h-[2px] overflow-hidden bg-brand/15">
-            <div className="h-full w-1/2 animate-pulse bg-brand" />
-          </div>
-        )}
+        <span className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md border ${marker}`}>
+          {status === 'verifying' && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+          {isDone && <Check className="h-3.5 w-3.5 stroke-[3]" />}
+          {hasFailed && <AlertCircle className="h-3.5 w-3.5" />}
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className={`block text-xs font-semibold ${isDone ? 'text-ok-ink' : hasFailed ? 'text-crit-ink' : 'text-ink-primary'}`}>{t(LABELS[status])}</span>
+          {status === 'idle' && <span className="mt-0.5 block text-2xs leading-snug text-ink-muted">{t('SecurityCheckSubIdle')}</span>}
+        </span>
+        {isDone ? <ShieldCheck className="h-5 w-5 shrink-0 text-ok-ink" aria-hidden /> : <Shield className="h-5 w-5 shrink-0 text-ink-muted" aria-hidden />}
       </button>
     );
   }

@@ -59,7 +59,8 @@ public sealed class DiagnosticTagJsonConverter : JsonConverter<DiagnosticTag>
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
     DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
     WriteIndented = false,
-    Converters = new[] { typeof(DiagnosticTagJsonConverter) })]
+    MaxDepth = MaxDepth,
+    Converters = new[] { typeof(DiagnosticTagJsonConverter), typeof(FiniteDoubleJsonConverter) })]
 [JsonSerializable(typeof(TraceSnapshot))]
 [JsonSerializable(typeof(List<TraceSnapshot>))]
 [JsonSerializable(typeof(LogRecord))]
@@ -87,4 +88,6 @@ public sealed class DiagnosticTagJsonConverter : JsonConverter<DiagnosticTag>
 [JsonSerializable(typeof(StorageStats))]
 public sealed partial class RuntimeLensJsonContext : JsonSerializerContext
 {
+    /// <summary>Each level of a call tree takes two levels of JSON. <see cref="RuntimeLensScope"/> limits the tree to a quarter of this depth.</summary>
+    internal const int MaxDepth = 256;
 }

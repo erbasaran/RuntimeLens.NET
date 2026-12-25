@@ -73,5 +73,10 @@ public sealed class AlertQueryOptions
     public DateTime? FromUtc { get; set; }
     public DateTime? ToUtc { get; set; }
     public string ServiceName { get; set; } = string.Empty;
+    public string Environment { get; set; } = string.Empty;
+    public string InstanceId { get; set; } = string.Empty;
+
+    /// <summary>When not <c>null</c>, only alerts of the listed services are returned. An empty list matches nothing.</summary>
+    public IReadOnlyCollection<string>? AllowedServices { get; set; }
     public int Limit { get; set; } = 200;
 }

@@ -18,7 +18,9 @@ public enum LogSeverity
 /// </summary>
 public sealed class LogRecord
 {
-    public string Id { get; set; } = Guid.NewGuid().ToString("N");
+    private Dictionary<string, string>? _properties;
+
+    public string Id { get; set; } = TelemetryId.New();
     public DateTime TimestampUtc { get; set; } = DateTime.UtcNow;
     public LogSeverity Severity { get; set; } = LogSeverity.Information;
     public string Category { get; set; } = string.Empty;
@@ -32,7 +34,12 @@ public sealed class LogRecord
     public string CorrelationId { get; set; } = string.Empty;
     public string Endpoint { get; set; } = string.Empty;
     public DiagnosticExceptionInfo? Exception { get; set; }
-    public Dictionary<string, string> Properties { get; set; } = new();
+
+    public Dictionary<string, string> Properties
+    {
+        get => _properties ??= new Dictionary<string, string>();
+        set => _properties = value;
+    }
 }
 
 /// <summary>
@@ -53,6 +60,10 @@ public sealed class LogQueryOptions
     public string CorrelationId { get; set; } = string.Empty;
     public string Endpoint { get; set; } = string.Empty;
     public bool OnlyErrors { get; set; }
+
+    /// <summary>When not <c>null</c>, only logs of the listed services are returned. An empty list matches nothing.</summary>
+    public IReadOnlyCollection<string>? AllowedServices { get; set; }
+
     public string SortBy { get; set; } = "Timestamp";
     public bool SortDescending { get; set; } = true;
     public int Page { get; set; } = 1;

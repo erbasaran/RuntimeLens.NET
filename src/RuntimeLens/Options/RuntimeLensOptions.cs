@@ -39,7 +39,10 @@ public enum RuntimeLensStorageProvider
     InMemory = 0,
     JsonLines = 1,
     Sqlite = 2,
-    Custom = 3
+    Custom = 3,
+    PostgreSql = 4,
+    SqlServer = 5,
+    Oracle = 6
 }
 
 /// <summary>
@@ -57,8 +60,13 @@ public enum QueueFullPolicy
 /// </summary>
 public sealed class PipelineOptions
 {
+    /// <summary>Items waiting to be stored. Beyond this number, <see cref="DropPolicy"/> decides what is discarded: the application never waits.</summary>
     public int QueueCapacity { get; set; } = 10000;
+
+    /// <summary>Number of items which are written at once without waiting for more. Under load, a backlog is written in larger batches.</summary>
     public int BatchSize { get; set; } = 128;
+
+    /// <summary>Longest time an item waits for its batch to fill. A pause of 250 ms in the traffic ends a batch earlier.</summary>
     public int FlushIntervalMs { get; set; } = 1000;
     public QueueFullPolicy DropPolicy { get; set; } = QueueFullPolicy.DropOldest;
     public int MaxRetryAttempts { get; set; } = 2;
@@ -250,6 +258,11 @@ public sealed class PerformanceOptions
 {
     public bool EnableSampling { get; set; } = true;
     public TimeSpan RuntimeCollectionInterval { get; set; } = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// How often aggregated custom metrics are written to storage. Recording a value only updates memory.
+    /// </summary>
+    public TimeSpan MetricFlushInterval { get; set; } = TimeSpan.FromSeconds(10);
     public int MaxMetricCardinality { get; set; } = 1000;
     public int MaxTagValueLength { get; set; } = 2048;
     public int MaxLogMessageLength { get; set; } = 8192;
@@ -288,6 +301,18 @@ public sealed class AlertingOptions
     public bool Enabled { get; set; } = true;
     public TimeSpan EvaluationInterval { get; set; } = TimeSpan.FromSeconds(15);
     public TimeSpan DefaultCooldown { get; set; } = TimeSpan.FromMinutes(1);
+
+    /// <summary>
+    /// Firing alerts that were raised by single events, such as one slow request, are resolved automatically when they have
+    /// not been acknowledged after this time. Set to <see cref="TimeSpan.Zero"/> to keep them until somebody reacts.
+    /// </summary>
+    public TimeSpan AutoResolveAfter { get; set; } = TimeSpan.FromHours(1);
+
+    /// <summary>
+    /// Error-rate and latency rules are evaluated only when at least this many requests completed within the last minute,
+    /// so that a single failing request on an idle service does not count as a 100% error rate.
+    /// </summary>
+    public int MinimumRequestCount { get; set; } = 5;
     public double ErrorRateThresholdPercent { get; set; } = 10.0;
     public double P95LatencyThresholdMs { get; set; } = 1000.0;
     public double P99LatencyThresholdMs { get; set; } = 2000.0;
@@ -340,6 +365,31 @@ public sealed class FilterOptions
         if (!string.IsNullOrWhiteSpace(path))
             _ignoredPaths.Add(path);
         return this;
+    }
+
+    // Replaced as a whole, because requests read it while the endpoints are still being built.
+    private volatile string[] _ingestionPaths = Array.Empty<string>();
+
+    /// <summary>
+    /// Remembers where telemetry of other instances arrives. Requests to it are not recorded, and the dashboard leaves them to the
+    /// endpoint, which checks its own key.
+    /// </summary>
+    internal void AddIngestionPath(string path)
+    {
+        var normalized = "/" + path.Trim().Trim('/');
+        lock (_ignoredPaths)
+        {
+            if (!IsIngestionPath(normalized)) _ingestionPaths = _ingestionPaths.Append(normalized).ToArray();
+        }
+    }
+
+    internal bool IsIngestionPath(string path)
+    {
+        foreach (var known in _ingestionPaths)
+        {
+            if (path.TrimEnd('/').Equals(known, StringComparison.OrdinalIgnoreCase)) return true;
+        }
+        return false;
     }
 }
 
@@ -425,6 +475,70 @@ public sealed class StorageOptions
 }
 
 /// <summary>
+/// Controls automatic tracing of client libraries that publish <see cref="System.Diagnostics.ActivitySource"/> telemetry.
+/// No additional packages are required: the libraries are observed through the .NET base class library.
+/// </summary>
+public sealed class InstrumentationOptions
+{
+    private readonly HashSet<string> _activitySources = new(StringComparer.OrdinalIgnoreCase)
+    {
+        // Relational databases
+        "Npgsql", "MySqlConnector", "connector-net", "Oracle.ManagedDataAccess.Core",
+        // Document and search engines
+        "MongoDB.Driver", "MongoDB.Driver.Core.Extensions.DiagnosticSources", "Elastic.Transport", "Elastic.Clients.Elasticsearch",
+        "OpenSearch.Net", "Cassandra.OpenTelemetry", "Couchbase.DotnetSdk.RequestTracer", "Azure.Cosmos.Operation",
+        // Message brokers and service buses
+        "RabbitMQ.Client.Publisher", "RabbitMQ.Client.Subscriber", "MassTransit", "Confluent.Kafka", "Confluent.Kafka.Extensions.Diagnostics",
+        "KafkaFlow.OpenTelemetry", "Azure.Messaging.ServiceBus*", "Azure.Messaging.EventHubs*", "NATS.Net", "NServiceBus.Core", "Wolverine", "Rebus.Diagnostics",
+        // Remote procedure calls
+        "Grpc.Net.Client", "OpenTelemetry.Instrumentation.GrpcNetClient"
+    };
+
+    /// <summary>Enables listening to the configured activity sources.</summary>
+    public bool EnableActivitySources { get; set; } = true;
+
+    /// <summary>Activity source names that are recorded. A trailing <c>*</c> matches any suffix.</summary>
+    public IReadOnlyCollection<string> ActivitySources => _activitySources;
+
+    /// <summary>Records activities of an additional source, for example your own <c>ActivitySource</c>.</summary>
+    public InstrumentationOptions TrackActivitySource(string name)
+    {
+        if (!string.IsNullOrWhiteSpace(name)) _activitySources.Add(name.Trim());
+        return this;
+    }
+
+    /// <summary>Stops recording activities of a built-in source.</summary>
+    public InstrumentationOptions IgnoreActivitySource(string name)
+    {
+        if (!string.IsNullOrWhiteSpace(name)) _activitySources.Remove(name.Trim());
+        return this;
+    }
+}
+
+/// <summary>
+/// Connection to a central RuntimeLens collector that receives a copy of all telemetry of this service.
+/// </summary>
+public sealed class CollectorExportOptions
+{
+    /// <summary>Ingestion address, for example <c>https://observability.internal/runtimelens/ingest</c>. <c>null</c> disables forwarding.</summary>
+    public Uri? Endpoint { get; set; }
+
+    /// <summary>Key expected by the collector's ingestion endpoint.</summary>
+    public string ApiKey { get; set; } = string.Empty;
+    public string ApiKeyHeaderName { get; set; } = "X-RuntimeLens-ApiKey";
+
+    /// <summary>Compresses batches with GZip. Older collectors that cannot read them are detected automatically.</summary>
+    public bool Compress { get; set; } = true;
+    public TimeSpan Timeout { get; set; } = TimeSpan.FromSeconds(15);
+
+    /// <summary>
+    /// Batches of up to <see cref="PipelineOptions.BatchSize"/> items kept in memory while the collector is unavailable.
+    /// The oldest batch is dropped when the queue is full.
+    /// </summary>
+    public int MaxQueuedBatches { get; set; } = 200;
+}
+
+/// <summary>
 /// Global configuration options for RuntimeLens diagnostics and APM engine.
 /// </summary>
 public sealed class RuntimeLensOptions
@@ -435,6 +549,11 @@ public sealed class RuntimeLensOptions
 
     public bool EnableDashboard { get; set; } = true;
     public bool EnableLogging { get; set; } = true;
+
+    /// <summary>
+    /// Lowest severity captured from <c>ILogger</c>. The logging filters of the host are applied first.
+    /// </summary>
+    public LogSeverity MinimumLogSeverity { get; set; } = LogSeverity.Trace;
     public bool EnableTracing { get; set; } = true;
     public bool EnableMetrics { get; set; } = true;
     public bool EnableRuntimeMetrics { get; set; } = true;
@@ -442,6 +561,11 @@ public sealed class RuntimeLensOptions
     public bool EnableSqlTracking { get; set; } = true;
     public bool EnableHttpTracking { get; set; } = true;
     public bool EnableRedisTracking { get; set; } = true;
+
+    /// <summary>
+    /// Records publish, receive, and process operations of message brokers (RabbitMQ, Kafka, Azure Service Bus, MassTransit, ...).
+    /// </summary>
+    public bool EnableMessagingTracking { get; set; } = true;
     public bool EnableMemoryTracking { get; set; } = true;
     public bool EnableGcTracking { get; set; } = true;
 
@@ -453,6 +577,19 @@ public sealed class RuntimeLensOptions
     public PerformanceOptions Performance { get; } = new();
     public MaskingOptions Masking { get; } = new();
     public AlertingOptions Alerting { get; } = new();
+    public InstrumentationOptions Instrumentation { get; } = new();
+    public CollectorExportOptions Collector { get; } = new();
+
+    /// <summary>
+    /// Sends a copy of all telemetry to a central RuntimeLens collector, which combines the services of a system into one
+    /// dashboard and topology map.
+    /// </summary>
+    public RuntimeLensOptions SendToCollector(string endpoint, string apiKey)
+    {
+        Collector.Endpoint = new Uri(endpoint, UriKind.Absolute);
+        Collector.ApiKey = apiKey ?? string.Empty;
+        return this;
+    }
 
     /// <summary>
     /// Configures pipeline batching and retention defaults tuned for sustained high-throughput workloads
@@ -483,6 +620,8 @@ public sealed class RuntimeLensOptions
             throw new ArgumentOutOfRangeException(nameof(Pipeline.BatchSize), Pipeline.BatchSize, "Pipeline.BatchSize must be at least 1.");
         if (Pipeline.FlushIntervalMs < 50)
             throw new ArgumentOutOfRangeException(nameof(Pipeline.FlushIntervalMs), Pipeline.FlushIntervalMs, "Pipeline.FlushIntervalMs must be at least 50ms.");
+        if (Collector.Endpoint is { } collector && (!collector.IsAbsoluteUri || (collector.Scheme != Uri.UriSchemeHttp && collector.Scheme != Uri.UriSchemeHttps)))
+            throw new ArgumentOutOfRangeException(nameof(Collector.Endpoint), collector, "Collector.Endpoint must be an absolute HTTP or HTTPS address.");
         if (Storage.MaxSnapshotsInMemory < 1)
             throw new ArgumentOutOfRangeException(nameof(Storage.MaxSnapshotsInMemory), Storage.MaxSnapshotsInMemory, "Storage.MaxSnapshotsInMemory must be positive.");
         if (Filters.SlowRequestThresholdMs < 0)

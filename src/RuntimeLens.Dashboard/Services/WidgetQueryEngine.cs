@@ -2,17 +2,38 @@ using System.Globalization;
 using Microsoft.Extensions.Options;
 using RuntimeLens.Abstractions;
 using RuntimeLens.Abstractions.Models;
+using RuntimeLens.Dashboard.Analytics;
+using RuntimeLens.Dashboard.Middleware;
 using RuntimeLens.Metrics;
 using RuntimeLens.Options;
+using RuntimeLens.Storage;
 
 namespace RuntimeLens.Dashboard.Services;
 
 /// <summary>
-/// Safe, strongly-typed server-side widget query execution engine powering all 15 Dashboard Builder
+/// Safe, strongly-typed server-side widget query execution engine powering all Dashboard Builder
 /// widget types from real telemetry data with zero arbitrary query or SQL injection surface.
 /// </summary>
+/// <remarks>
+/// Fixed captions are returned in English together with a <c>key</c> in the point metadata, which the user interface translates.
+/// </remarks>
 public sealed class WidgetQueryEngine
 {
+    private const int SeriesPoints = 60;
+    private const int HeatmapColumns = 24;
+
+    private static readonly (string Label, double From, double To)[] LatencyBuckets =
+    [
+        ("<10 ms", 0, 10),
+        ("10–50 ms", 10, 50),
+        ("50–100 ms", 50, 100),
+        ("100–250 ms", 100, 250),
+        ("250–500 ms", 250, 500),
+        ("500 ms–1 s", 500, 1000),
+        ("1–3 s", 1000, 3000),
+        (">3 s", 3000, double.PositiveInfinity)
+    ];
+
     private readonly IRuntimeLensStore _store;
     private readonly IRuntimeAnalysisEngine _analysis;
     private readonly RuntimeMetricsCollector? _runtimeCollector;
@@ -28,7 +49,12 @@ public sealed class WidgetQueryEngine
         _analysis = analysis ?? throw new ArgumentNullException(nameof(analysis));
         _options = options?.Value ?? new RuntimeLensOptions();
         _runtimeCollector = runtimeCollector;
+        Analytics = new TelemetryAnalytics(_store, _options);
     }
+
+    internal TelemetryAnalytics Analytics { get; }
+
+    private double SlowThresholdMs => _options.Filters.SlowRequestThresholdMs;
 
     public async ValueTask<WidgetQueryResult> ExecuteAsync(
         WidgetQueryRequest request,
@@ -36,633 +62,413 @@ public sealed class WidgetQueryEngine
         HashSet<string>? allowedServices = null)
     {
         request ??= new WidgetQueryRequest();
-        var limit = Math.Max(1, Math.Min(200, request.Limit));
+        var limit = Math.Clamp(request.Limit, 1, 200);
+        var service = request.ServiceName?.Trim() ?? string.Empty;
+        var scope = new AnalyticsScope(ToUtc(request.FromUtc), ToUtc(request.ToUtc), service, request.Environment?.Trim() ?? string.Empty, request.InstanceId?.Trim() ?? string.Empty, allowedServices);
 
-        if (allowedServices != null)
+        if (scope.IsEmpty || (allowedServices != null && service.Length > 0 && !allowedServices.Contains(service)))
         {
-            if (allowedServices.Count == 0)
-            {
-                return new WidgetQueryResult { DataSource = request.DataSource, Summary = "No permitted services" };
-            }
-
-            if (!string.IsNullOrWhiteSpace(request.ServiceName) && !allowedServices.Contains(request.ServiceName.Trim()))
-            {
-                return new WidgetQueryResult { DataSource = request.DataSource, Summary = "Service not permitted" };
-            }
-
-            if (string.IsNullOrWhiteSpace(request.ServiceName) && allowedServices.Count == 1)
-            {
-                request = new WidgetQueryRequest
-                {
-                    DataSource = request.DataSource,
-                    FromUtc = request.FromUtc,
-                    ToUtc = request.ToUtc,
-                    ServiceName = allowedServices.First(),
-                    Environment = request.Environment,
-                    InstanceId = request.InstanceId,
-                    Category = request.Category,
-                    Endpoint = request.Endpoint,
-                    MetricName = request.MetricName,
-                    Limit = request.Limit
-                };
-            }
+            return new WidgetQueryResult { DataSource = request.DataSource, Summary = "No permitted services" };
         }
 
-        switch (request.DataSource)
+        var result = request.DataSource switch
         {
-            case WidgetDataSource.OverviewKpis:
-                return await BuildOverviewKpisAsync(request, allowedServices, ct).ConfigureAwait(false);
-            case WidgetDataSource.LatencySeries:
-                return await BuildLatencySeriesAsync(request, allowedServices, ct).ConfigureAwait(false);
-            case WidgetDataSource.ThroughputSeries:
-                return await BuildThroughputSeriesAsync(request, allowedServices, ct).ConfigureAwait(false);
-            case WidgetDataSource.ErrorRateSeries:
-                return await BuildErrorRateSeriesAsync(request, allowedServices, ct).ConfigureAwait(false);
-            case WidgetDataSource.StatusDistribution:
-                return await BuildStatusDistributionAsync(request, allowedServices, ct).ConfigureAwait(false);
-            case WidgetDataSource.SlowestEndpoints:
-                return await BuildEndpointsTopNAsync(request, sortByLatency: true, limit, allowedServices, ct).ConfigureAwait(false);
-            case WidgetDataSource.BusiestEndpoints:
-                return await BuildEndpointsTopNAsync(request, sortByLatency: false, limit, allowedServices, ct).ConfigureAwait(false);
-            case WidgetDataSource.EndpointTable:
-                return await BuildEndpointTableAsync(request, limit, allowedServices, ct).ConfigureAwait(false);
-            case WidgetDataSource.RuntimeCpuSeries:
-                return await BuildRuntimeSeriesAsync(request, "cpu", allowedServices, ct).ConfigureAwait(false);
-            case WidgetDataSource.RuntimeMemorySeries:
-                return await BuildRuntimeSeriesAsync(request, "memory", allowedServices, ct).ConfigureAwait(false);
-            case WidgetDataSource.RuntimeGcSeries:
-                return await BuildRuntimeSeriesAsync(request, "gc", allowedServices, ct).ConfigureAwait(false);
-            case WidgetDataSource.RuntimeThreadPoolSeries:
-                return await BuildRuntimeSeriesAsync(request, "threadpool", allowedServices, ct).ConfigureAwait(false);
-            case WidgetDataSource.CustomMetricSeries:
-                return await BuildCustomMetricSeriesAsync(request, limit, allowedServices, ct).ConfigureAwait(false);
-            case WidgetDataSource.RecentLogs:
-                return await BuildRecentLogsAsync(request, limit, allowedServices, ct).ConfigureAwait(false);
-            case WidgetDataSource.RecentTraces:
-                return await BuildRecentTracesAsync(request, limit, allowedServices, ct).ConfigureAwait(false);
-            case WidgetDataSource.LatencyHistogram:
-                return await BuildLatencyHistogramAsync(request, allowedServices, ct).ConfigureAwait(false);
-            case WidgetDataSource.LatencyHeatmap:
-                return await BuildLatencyHeatmapAsync(request, allowedServices, ct).ConfigureAwait(false);
-            case WidgetDataSource.DependencyBreakdown:
-                return await BuildDependencyBreakdownAsync(request, allowedServices, ct).ConfigureAwait(false);
-            case WidgetDataSource.ExceptionBreakdown:
-                return await BuildExceptionBreakdownAsync(request, limit, allowedServices, ct).ConfigureAwait(false);
-            case WidgetDataSource.ActiveAlerts:
-                return BuildActiveAlerts(limit, allowedServices);
-            default:
-                return new WidgetQueryResult { DataSource = request.DataSource, Summary = "No data" };
-        }
-    }
-
-    private async ValueTask<List<TraceSnapshot>> GetFilteredRootTracesAsync(WidgetQueryRequest req, HashSet<string>? allowedServices, CancellationToken ct)
-    {
-        var all = await _store.GetTracesInRangeAsync(req.FromUtc, req.ToUtc, req.ServiceName, req.Environment, req.InstanceId, 3000, ct).ConfigureAwait(false);
-        if (allowedServices != null)
-        {
-            all = all.Where(t => !string.IsNullOrWhiteSpace(t.ServiceName) && allowedServices.Contains(t.ServiceName)).ToList();
-        }
-        var roots = all.Where(t => string.IsNullOrEmpty(t.ParentSpanId)).ToList();
-        if (roots.Count == 0 && all.Count > 0) roots = all.ToList();
-
-        if (!string.IsNullOrWhiteSpace(req.Category))
-        {
-            roots = roots.Where(t => t.Category.Equals(req.Category.Trim(), StringComparison.OrdinalIgnoreCase)).ToList();
-        }
-        if (!string.IsNullOrWhiteSpace(req.Endpoint))
-        {
-            roots = roots.Where(t => t.Endpoint.Contains(req.Endpoint.Trim(), StringComparison.OrdinalIgnoreCase) || t.OperationName.Contains(req.Endpoint.Trim(), StringComparison.OrdinalIgnoreCase)).ToList();
-        }
-
-        return roots;
-    }
-
-    private async ValueTask<WidgetQueryResult> BuildOverviewKpisAsync(WidgetQueryRequest req, HashSet<string>? allowedServices, CancellationToken ct)
-    {
-        var roots = await GetFilteredRootTracesAsync(req, allowedServices, ct).ConfigureAwait(false);
-        var total = roots.Count;
-        var durations = roots.Select(t => t.DurationMs).OrderBy(d => d).ToArray();
-        var avg = total > 0 ? Math.Round(durations.Average(), 2) : 0;
-        var p95 = ComputePercentile(durations, 95);
-        var errors = roots.Count(IsError);
-        var errRate = total > 0 ? Math.Round((double)errors / total * 100.0, 2) : 0;
-
-        var spanSec = total > 1
-            ? Math.Max(1.0, (roots.Max(t => t.StartTimestampUtc) - roots.Min(t => t.StartTimestampUtc)).TotalSeconds)
-            : 1.0;
-        var rps = Math.Round(total / spanSec, 2);
-        var activeAlertsCount = allowedServices is null
-            ? _analysis.GetActiveAlerts().Count
-            : _analysis.GetActiveAlerts().Count(a => !string.IsNullOrWhiteSpace(a.ServiceName) && allowedServices.Contains(a.ServiceName));
-
-        return new WidgetQueryResult
-        {
-            DataSource = WidgetDataSource.OverviewKpis,
-            PrimaryValue = avg,
-            SecondaryValue = errRate,
-            Unit = "ms",
-            Summary = $"{total} requests · {rps} req/s · {errRate}% errors",
-            Points = new List<WidgetSeriesPoint>
-            {
-                new() { Label = "Requests", Value = total, Category = "count" },
-                new() { Label = "RPS", Value = rps, Category = "req/s" },
-                new() { Label = "Avg Latency", Value = avg, Category = "ms" },
-                new() { Label = "P95 Latency", Value = p95, Category = "ms" },
-                new() { Label = "Error Rate", Value = errRate, Category = "%" },
-                new() { Label = "Active Alerts", Value = activeAlertsCount, Category = "count" }
-            }
+            WidgetDataSource.OverviewKpis => await BuildOverviewKpisAsync(request, scope, ct).ConfigureAwait(false),
+            WidgetDataSource.LatencySeries => await BuildLatencySeriesAsync(request, scope, ct).ConfigureAwait(false),
+            WidgetDataSource.ThroughputSeries => await BuildThroughputSeriesAsync(request, scope, ct).ConfigureAwait(false),
+            WidgetDataSource.ErrorRateSeries => await BuildErrorRateSeriesAsync(request, scope, ct).ConfigureAwait(false),
+            WidgetDataSource.StatusDistribution => await BuildStatusDistributionAsync(request, scope, ct).ConfigureAwait(false),
+            WidgetDataSource.SlowestEndpoints => await BuildEndpointsTopNAsync(request, scope, sortByLatency: true, limit, ct).ConfigureAwait(false),
+            WidgetDataSource.BusiestEndpoints => await BuildEndpointsTopNAsync(request, scope, sortByLatency: false, limit, ct).ConfigureAwait(false),
+            WidgetDataSource.EndpointTable => await BuildEndpointTableAsync(request, scope, limit, ct).ConfigureAwait(false),
+            WidgetDataSource.RuntimeCpuSeries or WidgetDataSource.RuntimeMemorySeries or WidgetDataSource.RuntimeGcSeries or WidgetDataSource.RuntimeThreadPoolSeries
+                => await BuildRuntimeSeriesAsync(request.DataSource, scope, ct).ConfigureAwait(false),
+            WidgetDataSource.CustomMetricSeries => await BuildCustomMetricSeriesAsync(request, scope, ct).ConfigureAwait(false),
+            WidgetDataSource.RecentLogs => await BuildRecentLogsAsync(request, scope, limit, ct).ConfigureAwait(false),
+            WidgetDataSource.RecentTraces => await BuildRecentTracesAsync(request, scope, limit, ct).ConfigureAwait(false),
+            WidgetDataSource.LatencyHistogram => await BuildLatencyHistogramAsync(request, scope, ct).ConfigureAwait(false),
+            WidgetDataSource.LatencyHeatmap => await BuildLatencyHeatmapAsync(request, scope, ct).ConfigureAwait(false),
+            WidgetDataSource.DependencyBreakdown => await BuildDependencyBreakdownAsync(scope, limit, ct).ConfigureAwait(false),
+            WidgetDataSource.ExceptionBreakdown => await BuildExceptionBreakdownAsync(scope, limit, ct).ConfigureAwait(false),
+            WidgetDataSource.ActiveAlerts => await BuildActiveAlertsAsync(scope, limit, ct).ConfigureAwait(false),
+            _ => new WidgetQueryResult { Summary = "No data" }
         };
+        result.DataSource = request.DataSource;
+        return result;
     }
 
-    private async ValueTask<WidgetQueryResult> BuildLatencySeriesAsync(WidgetQueryRequest req, HashSet<string>? allowedServices, CancellationToken ct)
+    private static DateTime? ToUtc(DateTime? value)
+        => value is { } v ? v.Kind == DateTimeKind.Unspecified ? DateTime.SpecifyKind(v, DateTimeKind.Utc) : v.ToUniversalTime() : null;
+
+    /// <summary>Entry spans by default. A category such as SQL or HttpClient selects the calls of that kind instead.</summary>
+    private async ValueTask<(AnalyticsData Data, List<SpanRollup> Rows, RollupStats Stats)> LoadAsync(WidgetQueryRequest request, AnalyticsScope scope, CancellationToken ct)
     {
-        var roots = await GetFilteredRootTracesAsync(req, allowedServices, ct).ConfigureAwait(false);
-        var ordered = roots.OrderBy(t => t.StartTimestampUtc).TakeLast(40).ToList();
-        var points = ordered.Select(t => new WidgetSeriesPoint
+        var data = await Analytics.LoadAsync(scope, ct).ConfigureAwait(false);
+        var category = request.Category?.Trim() ?? string.Empty;
+        var endpoint = request.Endpoint?.Trim() ?? string.Empty;
+        var rows = data.Rows
+            .Where(r => category.Length > 0 ? r.Category.Equals(category, StringComparison.OrdinalIgnoreCase) : r.IsEntry)
+            .Where(r => endpoint.Length == 0 || r.Name.Contains(endpoint, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        return (data with { Rows = rows }, rows, RollupStats.From(rows));
+    }
+
+    private static string FormatLabel(DateTime timestampUtc, int stepSeconds)
+        => timestampUtc.ToString(stepSeconds >= 86_400 ? "MM-dd" : stepSeconds >= 3600 ? "MM-dd HH:mm" : stepSeconds >= 60 ? "HH:mm" : "HH:mm:ss", CultureInfo.InvariantCulture);
+
+    private static List<WidgetSeriesPoint> MapSeries(TimeSeries series, Func<SeriesPoint, (double Value, double? Secondary)> select)
+        => series.Points.Select(p =>
         {
-            TimestampUtc = t.StartTimestampUtc,
-            Label = t.StartTimestampUtc.ToString("HH:mm:ss", CultureInfo.InvariantCulture),
-            Value = Math.Round(t.DurationMs, 2),
-            Category = IsError(t) ? "Error" : (t.DurationMs >= _options.Filters.SlowRequestThresholdMs ? "Slow" : "OK"),
-            Metadata = new Dictionary<string, string> { ["traceId"] = t.TraceId, ["operation"] = t.OperationName }
+            var (value, secondary) = select(p);
+            return new WidgetSeriesPoint { TimestampUtc = p.TimestampUtc, Label = FormatLabel(p.TimestampUtc, series.StepSeconds), Value = value, SecondaryValue = secondary };
         }).ToList();
 
+    private static WidgetSeriesPoint Labeled(string key, string label, double value, string category)
+        => new() { Label = label, Value = value, Category = category, Metadata = new Dictionary<string, string> { ["key"] = key } };
+
+    private async ValueTask<WidgetQueryResult> BuildOverviewKpisAsync(WidgetQueryRequest request, AnalyticsScope scope, CancellationToken ct)
+    {
+        var (data, _, stats) = await LoadAsync(request, scope, ct).ConfigureAwait(false);
+        var rps = Math.Round(stats.Count / data.Seconds, 2);
+        var average = RollupStats.Round(stats.AverageMs);
+        var errorRate = RollupStats.Round(stats.ErrorRatePercent);
+        var alerts = await Analytics.GetActiveAlertsAsync(_analysis, scope, ct).ConfigureAwait(false);
+
         return new WidgetQueryResult
         {
-            DataSource = WidgetDataSource.LatencySeries,
-            PrimaryValue = ordered.Count > 0 ? Math.Round(ordered.Average(x => x.DurationMs), 2) : 0,
+            PrimaryValue = average,
+            SecondaryValue = errorRate,
             Unit = "ms",
-            Points = points
+            Summary = string.Create(CultureInfo.InvariantCulture, $"{stats.Count} requests · {rps} req/s · {errorRate}% errors"),
+            Points =
+            [
+                Labeled("requests", "Requests", stats.Count, "count"),
+                Labeled("rps", "RPS", rps, "req/s"),
+                Labeled("avgLatency", "Avg Latency", average, "ms"),
+                Labeled("p95Latency", "P95 Latency", RollupStats.Round(stats.Percentile(95)), "ms"),
+                Labeled("errorRate", "Error Rate", errorRate, "%"),
+                Labeled("activeAlerts", "Active Alerts", alerts.Count, "count")
+            ]
         };
     }
 
-    private async ValueTask<WidgetQueryResult> BuildThroughputSeriesAsync(WidgetQueryRequest req, HashSet<string>? allowedServices, CancellationToken ct)
+    private async ValueTask<WidgetQueryResult> BuildLatencySeriesAsync(WidgetQueryRequest request, AnalyticsScope scope, CancellationToken ct)
     {
-        var roots = await GetFilteredRootTracesAsync(req, allowedServices, ct).ConfigureAwait(false);
-        var grouped = roots
-            .GroupBy(t => new DateTime(t.StartTimestampUtc.Year, t.StartTimestampUtc.Month, t.StartTimestampUtc.Day, t.StartTimestampUtc.Hour, t.StartTimestampUtc.Minute, 0, DateTimeKind.Utc))
-            .OrderBy(g => g.Key)
-            .TakeLast(30)
-            .Select(g => new WidgetSeriesPoint
-            {
-                TimestampUtc = g.Key,
-                Label = g.Key.ToString("HH:mm", CultureInfo.InvariantCulture),
-                Value = g.Count(),
-                SecondaryValue = g.Count(IsError)
-            }).ToList();
-
+        var (data, rows, stats) = await LoadAsync(request, scope, ct).ConfigureAwait(false);
         return new WidgetQueryResult
         {
-            DataSource = WidgetDataSource.ThroughputSeries,
-            PrimaryValue = roots.Count,
+            PrimaryValue = RollupStats.Round(stats.AverageMs),
+            SecondaryValue = RollupStats.Round(stats.Percentile(95)),
+            Unit = "ms",
+            Points = MapSeries(TelemetryAnalytics.CreateSeries(rows, data.FromUtc, data.ToUtc, SeriesPoints), p => (p.AvgMs, p.P95Ms))
+        };
+    }
+
+    private async ValueTask<WidgetQueryResult> BuildThroughputSeriesAsync(WidgetQueryRequest request, AnalyticsScope scope, CancellationToken ct)
+    {
+        var (data, rows, stats) = await LoadAsync(request, scope, ct).ConfigureAwait(false);
+        return new WidgetQueryResult
+        {
+            PrimaryValue = stats.Count,
+            SecondaryValue = stats.Errors,
             Unit = "req",
-            Points = grouped
+            Points = MapSeries(TelemetryAnalytics.CreateSeries(rows, data.FromUtc, data.ToUtc, SeriesPoints), p => (p.Count, p.ErrorCount))
         };
     }
 
-    private async ValueTask<WidgetQueryResult> BuildErrorRateSeriesAsync(WidgetQueryRequest req, HashSet<string>? allowedServices, CancellationToken ct)
+    private async ValueTask<WidgetQueryResult> BuildErrorRateSeriesAsync(WidgetQueryRequest request, AnalyticsScope scope, CancellationToken ct)
     {
-        var roots = await GetFilteredRootTracesAsync(req, allowedServices, ct).ConfigureAwait(false);
-        var grouped = roots
-            .GroupBy(t => new DateTime(t.StartTimestampUtc.Year, t.StartTimestampUtc.Month, t.StartTimestampUtc.Day, t.StartTimestampUtc.Hour, t.StartTimestampUtc.Minute, 0, DateTimeKind.Utc))
-            .OrderBy(g => g.Key)
-            .TakeLast(30)
-            .Select(g =>
-            {
-                var errPct = g.Any() ? Math.Round((double)g.Count(IsError) / g.Count() * 100.0, 2) : 0;
-                return new WidgetSeriesPoint
-                {
-                    TimestampUtc = g.Key,
-                    Label = g.Key.ToString("HH:mm", CultureInfo.InvariantCulture),
-                    Value = errPct,
-                    SecondaryValue = g.Count(IsError)
-                };
-            }).ToList();
-
-        var totalErr = roots.Count > 0 ? Math.Round((double)roots.Count(IsError) / roots.Count * 100.0, 2) : 0;
+        var (data, rows, stats) = await LoadAsync(request, scope, ct).ConfigureAwait(false);
         return new WidgetQueryResult
         {
-            DataSource = WidgetDataSource.ErrorRateSeries,
-            PrimaryValue = totalErr,
+            PrimaryValue = RollupStats.Round(stats.ErrorRatePercent),
             Unit = "%",
-            Points = grouped
+            Points = MapSeries(TelemetryAnalytics.CreateSeries(rows, data.FromUtc, data.ToUtc, SeriesPoints), p => (p.Count > 0 ? RollupStats.Round((double)p.ErrorCount / p.Count * 100.0) : 0, p.ErrorCount))
         };
     }
 
-    private async ValueTask<WidgetQueryResult> BuildStatusDistributionAsync(WidgetQueryRequest req, HashSet<string>? allowedServices, CancellationToken ct)
+    private async ValueTask<WidgetQueryResult> BuildStatusDistributionAsync(WidgetQueryRequest request, AnalyticsScope scope, CancellationToken ct)
     {
-        var roots = await GetFilteredRootTracesAsync(req, allowedServices, ct).ConfigureAwait(false);
-        int c2xx = 0, c3xx = 0, c4xx = 0, c5xx = 0, other = 0;
+        var (_, rows, _) = await LoadAsync(request, scope, ct).ConfigureAwait(false);
+        List<WidgetSeriesPoint> points =
+        [
+            Labeled("status2xx", "2xx Success", RuntimeLensDashboardMiddleware.CountStatus(rows, 200), "green"),
+            Labeled("status3xx", "3xx Redirect", RuntimeLensDashboardMiddleware.CountStatus(rows, 300), "blue"),
+            Labeled("status4xx", "4xx Client error", RuntimeLensDashboardMiddleware.CountStatus(rows, 400), "amber"),
+            Labeled("status5xx", "5xx Server error", RuntimeLensDashboardMiddleware.CountStatus(rows, 500), "red")
+        ];
+        return new WidgetQueryResult { PrimaryValue = points.Sum(p => p.Value), Unit = "req", Points = points.Where(p => p.Value > 0).ToList() };
+    }
 
-        foreach (var t in roots)
+    private async ValueTask<WidgetQueryResult> BuildEndpointsTopNAsync(WidgetQueryRequest request, AnalyticsScope scope, bool sortByLatency, int limit, CancellationToken ct)
+    {
+        var (data, rows, _) = await LoadAsync(request, scope, ct).ConfigureAwait(false);
+        var operations = Analytics.GetOperations(data with { Rows = AsEntries(rows) });
+        var points = (sortByLatency ? operations.OrderByDescending(o => o.AvgLatencyMs) : operations.OrderByDescending(o => o.Count)).Take(limit).Select(o => new WidgetSeriesPoint
         {
-            var code = t.HttpStatusCode ?? t.HttpDetails?.StatusCode ?? (t.Exception != null ? 500 : 200);
-            if (code >= 200 && code < 300) c2xx++;
-            else if (code >= 300 && code < 400) c3xx++;
-            else if (code >= 400 && code < 500) c4xx++;
-            else if (code >= 500) c5xx++;
-            else other++;
-        }
+            Label = o.OperationName,
+            Value = sortByLatency ? o.AvgLatencyMs : o.Count,
+            SecondaryValue = sortByLatency ? o.Count : o.AvgLatencyMs,
+            Category = o.ErrorCount > 0 ? "red" : o.AvgLatencyMs >= SlowThresholdMs ? "amber" : "blue"
+        }).ToList();
+        return new WidgetQueryResult { PrimaryValue = points.FirstOrDefault()?.Value ?? 0, Unit = sortByLatency ? "ms" : "calls", Points = points };
+    }
 
-        var points = new List<WidgetSeriesPoint>
-        {
-            new() { Label = "2xx Success", Value = c2xx, Category = "green" },
-            new() { Label = "3xx Redirect", Value = c3xx, Category = "blue" },
-            new() { Label = "4xx Client Err", Value = c4xx, Category = "amber" },
-            new() { Label = "5xx Server Err", Value = c5xx, Category = "red" }
-        };
-        if (other > 0) points.Add(new WidgetSeriesPoint { Label = "Other", Value = other, Category = "muted" });
-
+    private async ValueTask<WidgetQueryResult> BuildEndpointTableAsync(WidgetQueryRequest request, AnalyticsScope scope, int limit, CancellationToken ct)
+    {
+        var (data, rows, _) = await LoadAsync(request, scope, ct).ConfigureAwait(false);
+        var operations = Analytics.GetOperations(data with { Rows = AsEntries(rows) });
         return new WidgetQueryResult
         {
-            DataSource = WidgetDataSource.StatusDistribution,
-            PrimaryValue = roots.Count,
-            Unit = "req",
-            Points = points.Where(p => p.Value > 0).ToList()
+            PrimaryValue = operations.Count,
+            Columns = ["Endpoint", "Calls", "Avg (ms)", "P95 (ms)", "Error %"],
+            Rows = operations.Take(limit).Select(o => new Dictionary<string, string>
+            {
+                ["Endpoint"] = o.OperationName,
+                ["Calls"] = o.Count.ToString(CultureInfo.InvariantCulture),
+                ["Avg (ms)"] = o.AvgLatencyMs.ToString("F2", CultureInfo.InvariantCulture),
+                ["P95 (ms)"] = o.P95LatencyMs.ToString("F2", CultureInfo.InvariantCulture),
+                ["Error %"] = o.ErrorRatePercent.ToString("F1", CultureInfo.InvariantCulture)
+            }).ToList()
         };
     }
 
-    private async ValueTask<WidgetQueryResult> BuildEndpointsTopNAsync(WidgetQueryRequest req, bool sortByLatency, int limit, HashSet<string>? allowedServices, CancellationToken ct)
-    {
-        var roots = await GetFilteredRootTracesAsync(req, allowedServices, ct).ConfigureAwait(false);
-        var groups = roots
-            .GroupBy(t => string.IsNullOrEmpty(t.Endpoint) ? t.OperationName : t.Endpoint, StringComparer.OrdinalIgnoreCase)
-            .Select(g => new
-            {
-                Endpoint = g.First().Endpoint is { Length: > 0 } ep ? ep : g.First().OperationName,
-                Count = g.Count(),
-                AvgMs = Math.Round(g.Average(x => x.DurationMs), 2),
-                Errors = g.Count(IsError)
-            });
-
-        var sorted = sortByLatency
-            ? groups.OrderByDescending(g => g.AvgMs).Take(limit)
-            : groups.OrderByDescending(g => g.Count).Take(limit);
-
-        var points = sorted.Select(g => new WidgetSeriesPoint
+    /// <summary>Operations are computed from entries; a category filter already selected the rows that count.</summary>
+    private static List<SpanRollup> AsEntries(List<SpanRollup> rows)
+        => rows.TrueForAll(r => r.IsEntry) ? rows : rows.Select(r => r.IsEntry ? r : new SpanRollup
         {
-            Label = g.Endpoint,
-            Value = sortByLatency ? g.AvgMs : g.Count,
-            SecondaryValue = sortByLatency ? g.Count : g.AvgMs,
-            Category = g.Errors > 0 ? "red" : (g.AvgMs >= _options.Filters.SlowRequestThresholdMs ? "amber" : "blue")
+            BucketUtc = r.BucketUtc, ResolutionSeconds = r.ResolutionSeconds, ServiceName = r.ServiceName, Environment = r.Environment, InstanceId = r.InstanceId,
+            IsEntry = true, Kind = r.Kind, Category = r.Category, Name = r.Name, StatusCode = r.StatusCode, ErrorType = r.ErrorType, Count = r.Count,
+            ErrorCount = r.ErrorCount, SumDurationMs = r.SumDurationMs, MaxDurationMs = r.MaxDurationMs, SumMemoryBytes = r.SumMemoryBytes, Histogram = r.Histogram
         }).ToList();
 
-        return new WidgetQueryResult
-        {
-            DataSource = sortByLatency ? WidgetDataSource.SlowestEndpoints : WidgetDataSource.BusiestEndpoints,
-            PrimaryValue = points.Count > 0 ? points[0].Value : 0,
-            Unit = sortByLatency ? "ms" : "calls",
-            Points = points
-        };
-    }
-
-    private async ValueTask<WidgetQueryResult> BuildEndpointTableAsync(WidgetQueryRequest req, int limit, HashSet<string>? allowedServices, CancellationToken ct)
+    private async ValueTask<WidgetQueryResult> BuildRuntimeSeriesAsync(WidgetDataSource source, AnalyticsScope scope, CancellationToken ct)
     {
-        var roots = await GetFilteredRootTracesAsync(req, allowedServices, ct).ConfigureAwait(false);
-        var rows = roots
-            .GroupBy(t => string.IsNullOrEmpty(t.Endpoint) ? t.OperationName : t.Endpoint, StringComparer.OrdinalIgnoreCase)
-            .Select(g =>
-            {
-                var durs = g.Select(x => x.DurationMs).OrderBy(d => d).ToArray();
-                var errs = g.Count(IsError);
-                return new
-                {
-                    Endpoint = g.First().Endpoint is { Length: > 0 } ep ? ep : g.First().OperationName,
-                    Calls = g.Count(),
-                    Avg = Math.Round(durs.Average(), 2),
-                    P95 = ComputePercentile(durs, 95),
-                    ErrPct = Math.Round((double)errs / g.Count() * 100.0, 1)
-                };
-            })
-            .OrderByDescending(x => x.Avg)
-            .Take(limit)
-            .Select(x => new Dictionary<string, string>
-            {
-                ["Endpoint"] = x.Endpoint,
-                ["Calls"] = x.Calls.ToString(CultureInfo.InvariantCulture),
-                ["Avg (ms)"] = x.Avg.ToString("F2", CultureInfo.InvariantCulture),
-                ["P95 (ms)"] = x.P95.ToString("F2", CultureInfo.InvariantCulture),
-                ["Error %"] = x.ErrPct.ToString("F1", CultureInfo.InvariantCulture) + "%"
-            }).ToList();
+        var snapshots = (await _store.GetRuntimeSnapshotsAsync(scope.SamplesFromUtc, scope.ToUtc, scope.Service, scope.Environment, scope.Instance, 600, ct).ConfigureAwait(false))
+            .Where(s => scope.AllowedServices is null || scope.AllowedServices.Contains(s.ServiceName))
+            .OrderBy(s => s.TimestampUtc)
+            .ToList();
 
-        return new WidgetQueryResult
+        var includesNow = scope.ToUtc is null || scope.ToUtc >= DateTime.UtcNow.AddMinutes(-2);
+        if (snapshots.Count == 0 && includesNow && _runtimeCollector != null && (scope.AllowedServices is null || scope.AllowedServices.Contains(_options.ServiceName)))
         {
-            DataSource = WidgetDataSource.EndpointTable,
-            PrimaryValue = rows.Count,
-            Columns = new List<string> { "Endpoint", "Calls", "Avg (ms)", "P95 (ms)", "Error %" },
-            Rows = rows
-        };
-    }
-
-    private async ValueTask<WidgetQueryResult> BuildRuntimeSeriesAsync(WidgetQueryRequest req, string metricKind, HashSet<string>? allowedServices, CancellationToken ct)
-    {
-        var snaps = (await _store.GetRuntimeSnapshotsAsync(req.FromUtc, req.ToUtc, req.ServiceName, req.Environment, req.InstanceId, 60, ct).ConfigureAwait(false)).ToList();
-        if (allowedServices != null)
-        {
-            snaps = snaps.Where(s => !string.IsNullOrWhiteSpace(s.ServiceName) && allowedServices.Contains(s.ServiceName)).ToList();
-        }
-        var includesNow = !req.ToUtc.HasValue || req.ToUtc.Value >= DateTime.UtcNow.AddMinutes(-2);
-        var hostServiceAllowed = allowedServices is null || allowedServices.Contains(_options.ServiceName ?? string.Empty);
-        if (snaps.Count == 0 && includesNow && _runtimeCollector != null && hostServiceAllowed)
-        {
-            snaps.Add(_runtimeCollector.Collect());
+            snapshots.Add(_runtimeCollector.Collect());
         }
 
-        var points = snaps.Select(s =>
+        // Several instances report at slightly different times: show the average of each interval instead of jumping between them.
+        var size = Math.Max(1, (int)Math.Ceiling(snapshots.Count / 60.0));
+        var points = snapshots.Chunk(Math.Max(size, snapshots.Select(s => s.InstanceId).Distinct(StringComparer.OrdinalIgnoreCase).Count())).Select(group =>
         {
-            double val = metricKind switch
+            var (value, secondary) = source switch
             {
-                "cpu" => s.CpuUsagePercent,
-                "memory" => Math.Round(s.WorkingSetBytes / (1024.0 * 1024.0), 2),
-                "gc" => s.Gen0Collections + s.Gen1Collections + s.Gen2Collections,
-                _ => s.ThreadPoolWorkerThreads
-            };
-            double? sec = metricKind switch
-            {
-                "memory" => Math.Round(s.ManagedHeapBytes / (1024.0 * 1024.0), 2),
-                "gc" => s.Gen2Collections,
-                "threadpool" => s.ThreadPoolQueueLength,
-                _ => null
+                WidgetDataSource.RuntimeCpuSeries => (group.Average(s => s.CpuUsagePercent), (double?)null),
+                WidgetDataSource.RuntimeMemorySeries => (group.Average(s => s.WorkingSetBytes / 1048576.0), group.Average(s => s.ManagedHeapBytes / 1048576.0)),
+                WidgetDataSource.RuntimeGcSeries => (group.Average(s => s.GcPauseTimePercentage), group.Average(s => (double)s.Gen2Collections)),
+                _ => (group.Average(s => (double)s.ThreadPoolWorkerThreads), group.Average(s => (double)s.ThreadPoolQueueLength))
             };
             return new WidgetSeriesPoint
             {
-                TimestampUtc = s.TimestampUtc,
-                Label = s.TimestampUtc.ToString("HH:mm:ss", CultureInfo.InvariantCulture),
-                Value = val,
-                SecondaryValue = sec
+                TimestampUtc = group[^1].TimestampUtc,
+                Label = group[^1].TimestampUtc.ToString("HH:mm:ss", CultureInfo.InvariantCulture),
+                Value = Math.Round(value, 2),
+                SecondaryValue = secondary is { } s ? Math.Round(s, 2) : null
             };
         }).ToList();
 
-        var latest = points.Count > 0 ? points[^1].Value : 0;
-        var unit = metricKind switch { "cpu" => "%", "memory" => "MB", "gc" => "GC", _ => "threads" };
-
         return new WidgetQueryResult
         {
-            DataSource = req.DataSource,
-            PrimaryValue = latest,
-            Unit = unit,
+            PrimaryValue = points.LastOrDefault()?.Value ?? 0,
+            SecondaryValue = points.LastOrDefault()?.SecondaryValue,
+            Unit = source switch { WidgetDataSource.RuntimeCpuSeries or WidgetDataSource.RuntimeGcSeries => "%", WidgetDataSource.RuntimeMemorySeries => "MB", _ => "threads" },
             Points = points
         };
     }
 
-    private async ValueTask<WidgetQueryResult> BuildCustomMetricSeriesAsync(WidgetQueryRequest req, int limit, HashSet<string>? allowedServices, CancellationToken ct)
+    private async ValueTask<WidgetQueryResult> BuildCustomMetricSeriesAsync(WidgetQueryRequest request, AnalyticsScope scope, CancellationToken ct)
     {
-        var metricName = req.MetricName;
-        if (string.IsNullOrWhiteSpace(metricName))
+        var metricName = request.MetricName?.Trim() ?? string.Empty;
+        if (metricName.Length == 0)
         {
-            var names = await _store.GetMetricNamesAsync(ct).ConfigureAwait(false);
-            metricName = names.FirstOrDefault() ?? string.Empty;
+            metricName = (await _store.GetMetricNamesAsync(scope.AllowedServices, ct).ConfigureAwait(false)).FirstOrDefault() ?? string.Empty;
         }
+        if (metricName.Length == 0) return new WidgetQueryResult();
 
-        var pts = await _store.QueryMetricsAsync(new MetricQueryOptions
-        {
-            Name = metricName,
-            FromUtc = req.FromUtc,
-            ToUtc = req.ToUtc,
-            ServiceName = req.ServiceName,
-            Environment = req.Environment,
-            InstanceId = req.InstanceId,
-            Limit = Math.Max(30, limit)
-        }, ct).ConfigureAwait(false);
+        var points = scope.IsEmpty ? [] : await MetricSeriesBuilder.ReadAsync(_store, metricName, scope, ct).ConfigureAwait(false);
 
-        if (allowedServices != null)
-        {
-            pts = pts.Where(p => !string.IsNullOrWhiteSpace(p.ServiceName) && allowedServices.Contains(p.ServiceName)).ToList();
-        }
-
-        var series = pts.Select(p => new WidgetSeriesPoint
-        {
-            TimestampUtc = p.TimestampUtc,
-            Label = p.TimestampUtc.ToString("HH:mm:ss", CultureInfo.InvariantCulture),
-            Value = Math.Round(p.Value, 2),
-            Category = p.Name
-        }).ToList();
-
+        // A widget shows one line, so the most complete series represents the metric.
+        var series = MetricSeriesBuilder.Build(points).MaxBy(s => s.Points.Count);
         return new WidgetQueryResult
         {
-            DataSource = WidgetDataSource.CustomMetricSeries,
-            PrimaryValue = series.Count > 0 ? series[^1].Value : 0,
-            Unit = pts.FirstOrDefault()?.Unit ?? string.Empty,
+            PrimaryValue = series?.Latest ?? 0,
+            Unit = points.LastOrDefault()?.Unit ?? string.Empty,
             Summary = metricName,
-            Points = series
+            Points = series?.Points.Select(p => new WidgetSeriesPoint
+            {
+                TimestampUtc = p.TimestampUtc,
+                Label = p.TimestampUtc.ToString("HH:mm:ss", CultureInfo.InvariantCulture),
+                Value = p.Value,
+                Category = metricName
+            }).ToList() ?? []
         };
     }
 
-    private async ValueTask<WidgetQueryResult> BuildRecentLogsAsync(WidgetQueryRequest req, int limit, HashSet<string>? allowedServices, CancellationToken ct)
+    private async ValueTask<WidgetQueryResult> BuildRecentLogsAsync(WidgetQueryRequest request, AnalyticsScope scope, int limit, CancellationToken ct)
     {
-        var paged = await _store.QueryLogsAsync(new LogQueryOptions
+        var page = await _store.QueryLogsAsync(new LogQueryOptions
         {
-            FromUtc = req.FromUtc,
-            ToUtc = req.ToUtc,
-            ServiceName = req.ServiceName,
-            Environment = req.Environment,
-            InstanceId = req.InstanceId,
-            Endpoint = req.Endpoint,
-            Page = 1,
-            PageSize = allowedServices != null && string.IsNullOrWhiteSpace(req.ServiceName) ? 200 : Math.Min(50, limit)
+            FromUtc = scope.FromUtc,
+            ToUtc = scope.ToUtc,
+            ServiceName = scope.Service,
+            Environment = scope.Environment,
+            InstanceId = scope.Instance,
+            AllowedServices = scope.AllowedServices,
+            Endpoint = request.Endpoint ?? string.Empty,
+            PageSize = Math.Min(50, limit)
         }, ct).ConfigureAwait(false);
 
-        var items = allowedServices != null
-            ? paged.Items.Where(l => !string.IsNullOrWhiteSpace(l.ServiceName) && allowedServices.Contains(l.ServiceName)).Take(Math.Min(50, limit)).ToList()
-            : paged.Items.ToList();
-
-        var rows = items.Select(l => new Dictionary<string, string>
-        {
-            ["Timestamp"] = l.TimestampUtc.ToString("O", CultureInfo.InvariantCulture),
-            ["Severity"] = l.Severity.ToString(),
-            ["Category"] = l.Category,
-            ["Message"] = l.Message,
-            ["TraceId"] = l.TraceId
-        }).ToList();
-
         return new WidgetQueryResult
         {
-            DataSource = WidgetDataSource.RecentLogs,
-            PrimaryValue = allowedServices != null && string.IsNullOrWhiteSpace(req.ServiceName) ? items.Count : paged.TotalCount,
-            Columns = new List<string> { "Timestamp", "Severity", "Category", "Message", "TraceId" },
-            Rows = rows
-        };
-    }
-
-    private async ValueTask<WidgetQueryResult> BuildRecentTracesAsync(WidgetQueryRequest req, int limit, HashSet<string>? allowedServices, CancellationToken ct)
-    {
-        var roots = await GetFilteredRootTracesAsync(req, allowedServices, ct).ConfigureAwait(false);
-        var recent = roots.OrderByDescending(t => t.StartTimestampUtc).Take(Math.Min(40, limit)).Reverse().ToList();
-        var points = recent.Select(t => new WidgetSeriesPoint
-        {
-            TimestampUtc = t.StartTimestampUtc,
-            Label = string.IsNullOrEmpty(t.Endpoint) ? t.OperationName : t.Endpoint,
-            Value = Math.Round(t.DurationMs, 2),
-            Category = IsError(t) ? "Error" : (t.DurationMs >= _options.Filters.SlowRequestThresholdMs ? "Slow" : "OK"),
-            Metadata = new Dictionary<string, string> { ["traceId"] = t.TraceId, ["spanId"] = t.SpanId }
-        }).ToList();
-
-        return new WidgetQueryResult
-        {
-            DataSource = WidgetDataSource.RecentTraces,
-            PrimaryValue = roots.Count,
-            Unit = "ms",
-            Points = points
-        };
-    }
-
-    private async ValueTask<WidgetQueryResult> BuildLatencyHistogramAsync(WidgetQueryRequest req, HashSet<string>? allowedServices, CancellationToken ct)
-    {
-        var roots = await GetFilteredRootTracesAsync(req, allowedServices, ct).ConfigureAwait(false);
-        var buckets = new (string Label, double Min, double Max)[]
-        {
-            ("<10ms", 0, 10),
-            ("10–50ms", 10, 50),
-            ("50–100ms", 50, 100),
-            ("100–250ms", 100, 250),
-            ("250–500ms", 250, 500),
-            ("500ms–1s", 500, 1000),
-            (">1s", 1000, double.MaxValue)
-        };
-
-        var points = buckets.Select(b => new WidgetSeriesPoint
-        {
-            Label = b.Label,
-            Value = roots.Count(t => t.DurationMs >= b.Min && t.DurationMs < b.Max),
-            Category = b.Min >= _options.Filters.SlowRequestThresholdMs ? "amber" : "blue"
-        }).ToList();
-
-        return new WidgetQueryResult
-        {
-            DataSource = WidgetDataSource.LatencyHistogram,
-            PrimaryValue = roots.Count,
-            Unit = "traces",
-            Points = points
-        };
-    }
-
-    private async ValueTask<WidgetQueryResult> BuildLatencyHeatmapAsync(WidgetQueryRequest req, HashSet<string>? allowedServices, CancellationToken ct)
-    {
-        var roots = await GetFilteredRootTracesAsync(req, allowedServices, ct).ConfigureAwait(false);
-        var ordered = roots.OrderBy(t => t.StartTimestampUtc).TakeLast(120).ToList();
-        var points = new List<WidgetSeriesPoint>();
-
-        if (ordered.Count > 0)
-        {
-            var chunkSize = Math.Max(1, ordered.Count / 10);
-            for (var i = 0; i < ordered.Count; i += chunkSize)
+            PrimaryValue = page.TotalCount,
+            Columns = ["Timestamp", "Severity", "Category", "Message", "TraceId"],
+            Rows = page.Items.Select(l => new Dictionary<string, string>
             {
-                var slice = ordered.Skip(i).Take(chunkSize).ToList();
-                var label = slice[0].StartTimestampUtc.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
-                points.Add(new WidgetSeriesPoint
-                {
-                    Label = label,
-                    Value = slice.Count(t => t.DurationMs < 50),
-                    SecondaryValue = slice.Count(t => t.DurationMs >= 50 && t.DurationMs < _options.Filters.SlowRequestThresholdMs),
-                    Metadata = new Dictionary<string, string>
-                    {
-                        ["slow"] = slice.Count(t => t.DurationMs >= _options.Filters.SlowRequestThresholdMs).ToString(CultureInfo.InvariantCulture)
-                    }
-                });
-            }
-        }
-
-        return new WidgetQueryResult
-        {
-            DataSource = WidgetDataSource.LatencyHeatmap,
-            PrimaryValue = ordered.Count,
-            Points = points
+                ["Timestamp"] = l.TimestampUtc.ToString("O", CultureInfo.InvariantCulture),
+                ["Severity"] = l.Severity.ToString(),
+                ["Category"] = l.Category,
+                ["Message"] = l.Message,
+                ["TraceId"] = l.TraceId
+            }).ToList()
         };
     }
 
-    private async ValueTask<WidgetQueryResult> BuildDependencyBreakdownAsync(WidgetQueryRequest req, HashSet<string>? allowedServices, CancellationToken ct)
+    private async ValueTask<WidgetQueryResult> BuildRecentTracesAsync(WidgetQueryRequest request, AnalyticsScope scope, int limit, CancellationToken ct)
     {
-        var all = await _store.GetTracesInRangeAsync(req.FromUtc, req.ToUtc, req.ServiceName, req.Environment, req.InstanceId, 3000, ct).ConfigureAwait(false);
-        if (allowedServices != null)
+        var page = await _store.QueryTracesAsync(new TraceQueryOptions
         {
-            all = all.Where(t => !string.IsNullOrWhiteSpace(t.ServiceName) && allowedServices.Contains(t.ServiceName)).ToList();
-        }
-        var sqlCount = all.Count(t => t.SqlDetails != null || t.Category.Equals("SQL", StringComparison.OrdinalIgnoreCase) || t.Category.Equals("Database", StringComparison.OrdinalIgnoreCase));
-        var redisCount = all.Count(t => t.RedisDetails != null || t.Category.Equals("REDIS", StringComparison.OrdinalIgnoreCase));
-        var outHttpCount = all.Count(t => t.HttpDetails != null && t.HttpDetails.IsOutgoing);
-        var appCount = Math.Max(0, all.Count - sqlCount - redisCount - outHttpCount);
-
-        var points = new List<WidgetSeriesPoint>
-        {
-            new() { Label = "SQL / Database", Value = sqlCount, Category = "purple" },
-            new() { Label = "Redis Cache", Value = redisCount, Category = "red" },
-            new() { Label = "Outgoing HTTP", Value = outHttpCount, Category = "cyan" },
-            new() { Label = "Application / HTTP", Value = appCount, Category = "blue" }
-        }.Where(p => p.Value > 0).ToList();
+            FromUtc = scope.FromUtc,
+            ToUtc = scope.ToUtc,
+            ServiceName = scope.Service,
+            Environment = scope.Environment,
+            InstanceId = scope.Instance,
+            AllowedServices = scope.AllowedServices,
+            Category = request.Category ?? string.Empty,
+            Endpoint = request.Endpoint ?? string.Empty,
+            SlowThresholdMs = SlowThresholdMs,
+            PageSize = Math.Min(40, limit)
+        }, ct).ConfigureAwait(false);
 
         return new WidgetQueryResult
         {
-            DataSource = WidgetDataSource.DependencyBreakdown,
-            PrimaryValue = sqlCount + redisCount + outHttpCount,
-            Unit = "calls",
-            Points = points
+            PrimaryValue = page.TotalCount,
+            Unit = "ms",
+            Points = page.Items.Reverse().Select(t => new WidgetSeriesPoint
+            {
+                TimestampUtc = t.StartTimestampUtc,
+                Label = string.IsNullOrEmpty(t.Endpoint) ? t.OperationName : t.Endpoint,
+                Value = RollupStats.Round(t.DurationMs),
+                Category = t.IsError() ? "Error" : t.DurationMs >= SlowThresholdMs ? "Slow" : "OK",
+                Metadata = new Dictionary<string, string> { ["traceId"] = t.TraceId, ["spanId"] = t.SpanId }
+            }).ToList()
         };
     }
 
-    private async ValueTask<WidgetQueryResult> BuildExceptionBreakdownAsync(WidgetQueryRequest req, int limit, HashSet<string>? allowedServices, CancellationToken ct)
+    private async ValueTask<WidgetQueryResult> BuildLatencyHistogramAsync(WidgetQueryRequest request, AnalyticsScope scope, CancellationToken ct)
     {
-        var all = await _store.GetTracesInRangeAsync(req.FromUtc, req.ToUtc, req.ServiceName, req.Environment, req.InstanceId, 3000, ct).ConfigureAwait(false);
-        if (allowedServices != null)
+        var (_, _, stats) = await LoadAsync(request, scope, ct).ConfigureAwait(false);
+        return new WidgetQueryResult
         {
-            all = all.Where(t => !string.IsNullOrWhiteSpace(t.ServiceName) && allowedServices.Contains(t.ServiceName)).ToList();
+            PrimaryValue = stats.Count,
+            Unit = "traces",
+            Points = LatencyBuckets.Select(b => new WidgetSeriesPoint
+            {
+                Label = b.Label,
+                Value = stats.CountBetween(b.From, b.To),
+                Category = b.From >= SlowThresholdMs ? "amber" : "blue"
+            }).ToList()
+        };
+    }
+
+    private async ValueTask<WidgetQueryResult> BuildLatencyHeatmapAsync(WidgetQueryRequest request, AnalyticsScope scope, CancellationToken ct)
+    {
+        const double fastMs = 50;
+        var (data, rows, stats) = await LoadAsync(request, scope, ct).ConfigureAwait(false);
+        var resolution = rows.Count > 0 ? rows.Max(r => r.ResolutionSeconds) : 10;
+        var step = TelemetryAnalytics.SelectStep(data.ToUtc - data.FromUtc, resolution, HeatmapColumns);
+        var ticks = step * TimeSpan.TicksPerSecond;
+        var columns = rows.GroupBy(r => r.BucketUtc.Ticks / ticks).ToDictionary(g => g.Key, RollupStats.From);
+
+        var points = new List<WidgetSeriesPoint>();
+        for (var slot = data.FromUtc.Ticks / ticks; stats.Count > 0 && slot <= data.ToUtc.Ticks / ticks; slot++)
+        {
+            columns.TryGetValue(slot, out var column);
+            var start = new DateTime(slot * ticks, DateTimeKind.Utc);
+            points.Add(new WidgetSeriesPoint
+            {
+                TimestampUtc = start,
+                Label = FormatLabel(start, step),
+                Value = column?.CountBetween(0, fastMs) ?? 0,
+                SecondaryValue = column?.CountBetween(fastMs, SlowThresholdMs) ?? 0,
+                Metadata = new Dictionary<string, string> { ["slow"] = (column?.CountAbove(SlowThresholdMs) ?? 0).ToString(CultureInfo.InvariantCulture) }
+            });
         }
-        var groups = all
-            .Where(t => t.Exception != null)
-            .GroupBy(t => t.Exception!.Type, StringComparer.OrdinalIgnoreCase)
-            .OrderByDescending(g => g.Count())
-            .Take(limit)
+        return new WidgetQueryResult { PrimaryValue = stats.Count, Points = points };
+    }
+
+    private async ValueTask<WidgetQueryResult> BuildDependencyBreakdownAsync(AnalyticsScope scope, int limit, CancellationToken ct)
+    {
+        var data = await Analytics.LoadAsync(scope, ct).ConfigureAwait(false);
+        var points = data.Rows
+            .Where(r => r.DependencySystem.Length > 0)
+            .GroupBy(r => (r.DependencyType, r.DependencySystem))
             .Select(g => new WidgetSeriesPoint
             {
-                Label = g.Key,
-                Value = g.Count(),
-                Category = "red"
-            }).ToList();
+                Label = g.Key.DependencySystem,
+                Value = g.Sum(r => r.Count),
+                SecondaryValue = RollupStats.Round(RollupStats.From(g).AverageMs),
+                Category = g.Key.DependencyType switch
+                {
+                    DependencyTypes.Database => "purple",
+                    DependencyTypes.Cache => "red",
+                    DependencyTypes.Http => "cyan",
+                    DependencyTypes.Messaging => "amber",
+                    DependencyTypes.Search => "green",
+                    _ => "blue"
+                },
+                Metadata = new Dictionary<string, string> { ["key"] = "system:" + g.Key.DependencySystem }
+            })
+            .OrderByDescending(p => p.Value)
+            .Take(limit)
+            .ToList();
+        return new WidgetQueryResult { PrimaryValue = points.Sum(p => p.Value), Unit = "calls", Points = points };
+    }
 
+    private async ValueTask<WidgetQueryResult> BuildExceptionBreakdownAsync(AnalyticsScope scope, int limit, CancellationToken ct)
+    {
+        var groups = TelemetryAnalytics.GetExceptions(await Analytics.LoadAsync(scope, ct).ConfigureAwait(false));
         return new WidgetQueryResult
         {
-            DataSource = WidgetDataSource.ExceptionBreakdown,
-            PrimaryValue = groups.Sum(g => g.Value),
+            PrimaryValue = groups.Sum(g => g.Count),
             Unit = "exceptions",
-            Points = groups
+            Points = groups.Take(limit).Select(g => new WidgetSeriesPoint { Label = g.Type, Value = g.Count, Category = "red" }).ToList()
         };
     }
 
-    private WidgetQueryResult BuildActiveAlerts(int limit, HashSet<string>? allowedServices)
+    private async ValueTask<WidgetQueryResult> BuildActiveAlertsAsync(AnalyticsScope scope, int limit, CancellationToken ct)
     {
-        var allAlerts = _analysis.GetActiveAlerts();
-        var filtered = allowedServices is null
-            ? allAlerts
-            : allAlerts.Where(a => !string.IsNullOrWhiteSpace(a.ServiceName) && allowedServices.Contains(a.ServiceName));
-        var alerts = filtered.Take(limit).ToList();
-        var rows = alerts.Select(a => new Dictionary<string, string>
-        {
-            ["Rule"] = a.RuleName,
-            ["Severity"] = a.Severity.ToString(),
-            ["State"] = a.State.ToString(),
-            ["Message"] = a.Message,
-            ["Timestamp"] = a.TimestampUtc.ToString("O", CultureInfo.InvariantCulture)
-        }).ToList();
-
+        var alerts = await Analytics.GetActiveAlertsAsync(_analysis, scope, ct).ConfigureAwait(false);
         return new WidgetQueryResult
         {
-            DataSource = WidgetDataSource.ActiveAlerts,
             PrimaryValue = alerts.Count,
-            Columns = new List<string> { "Rule", "Severity", "State", "Message", "Timestamp" },
-            Rows = rows
+            Columns = ["Rule", "Severity", "State", "Message", "Timestamp"],
+            Rows = alerts.Take(limit).Select(a => new Dictionary<string, string>
+            {
+                ["Rule"] = a.RuleName,
+                ["RuleId"] = a.RuleId ?? string.Empty,
+                ["Severity"] = a.Severity.ToString(),
+                ["State"] = a.State.ToString(),
+                ["Message"] = a.Message,
+                ["Timestamp"] = a.TimestampUtc.ToString("O", CultureInfo.InvariantCulture)
+            }).ToList()
         };
-    }
-
-    private static bool IsError(TraceSnapshot t)
-        => t.Exception != null || (t.HttpStatusCode.HasValue && t.HttpStatusCode.Value >= 500);
-
-    private static double ComputePercentile(double[] sortedValues, double percentile)
-    {
-        if (sortedValues.Length == 0) return 0.0;
-        if (sortedValues.Length == 1) return Math.Round(sortedValues[0], 2);
-        var rank = (percentile / 100.0) * (sortedValues.Length - 1);
-        var lower = (int)Math.Floor(rank);
-        var upper = (int)Math.Ceiling(rank);
-        if (lower == upper) return Math.Round(sortedValues[lower], 2);
-        return Math.Round(sortedValues[lower] + (rank - lower) * (sortedValues[upper] - sortedValues[lower]), 2);
     }
 }

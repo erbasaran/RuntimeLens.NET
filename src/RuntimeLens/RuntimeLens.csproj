@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFrameworks>netstandard2.0;net8.0;net9.0;net10.0</TargetFrameworks>
+    <TargetFrameworks>netstandard2.0;net8.0;net9.0;net10.0;net11.0</TargetFrameworks>
     <RootNamespace>RuntimeLens</RootNamespace>
     <AssemblyName>RuntimeLens</AssemblyName>
     <Description>In-process .NET observability and APM engine with low-overhead tracing, structured logging, metrics, sensitive-data masking, multi-channel alert notifications (Email/Webhook/Telegram with repeat cooldown), fluent retention, and InMemory/JSONL storage.</Description>
@@ -29,10 +29,15 @@
     <InternalsVisibleTo Include="RuntimeLens.AspNetCore" />
     <InternalsVisibleTo Include="RuntimeLens.Dashboard" />
     <InternalsVisibleTo Include="RuntimeLens.Storage.SQLite" />
+    <InternalsVisibleTo Include="RuntimeLens.Storage.PostgreSql" />
+    <InternalsVisibleTo Include="RuntimeLens.Storage.SqlServer" />
+    <InternalsVisibleTo Include="RuntimeLens.Storage.Oracle" />
     <InternalsVisibleTo Include="RuntimeLens.Integrations.EntityFrameworkCore" />
     <InternalsVisibleTo Include="RuntimeLens.Integrations.Redis" />
+    <InternalsVisibleTo Include="RuntimeLens.Integrations.Kafka" />
     <InternalsVisibleTo Include="RuntimeLens.OpenTelemetry" />
     <InternalsVisibleTo Include="RuntimeLens.UnitTests" />
+    <InternalsVisibleTo Include="RuntimeLens.IntegrationTests" />
   </ItemGroup>
 
 </Project>

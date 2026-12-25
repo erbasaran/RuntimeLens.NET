@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>netstandard2.0;net8.0;net9.0;net10.0;net11.0</TargetFrameworks>
+    <RootNamespace>RuntimeLens.Integrations.Kafka</RootNamespace>
+    <AssemblyName>RuntimeLens.Integrations.Kafka</AssemblyName>
+    <Description>Optional Apache Kafka instrumentation for RuntimeLens. Records produced and consumed messages of Confluent.Kafka clients and links producers to consumers across services with W3C trace context.</Description>
+    <PackageTags>diagnostics;observability;apm;kafka;confluent;messaging;tracing;topology;runtimelens</PackageTags>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\RuntimeLens\RuntimeLens.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Confluent.Kafka" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(TargetFramework)' == 'netstandard2.0'">
+    <PackageReference Include="Microsoft.Bcl.AsyncInterfaces" />
+    <PackageReference Include="System.Threading.Tasks.Extensions" />
+  </ItemGroup>
+
+</Project>

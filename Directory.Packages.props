@@ -3,40 +3,69 @@
     <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
   </PropertyGroup>
 
+  <!--
+    Shared-framework aligned versions.
+    .NET 11 consumers get the 11.0 servicing band; every other TFM stays on the .NET 10 LTS servicing band so that
+    installing RuntimeLens never forces an LTS application onto STS packages.
+  -->
+  <PropertyGroup>
+    <RuntimeLensExtensionsVersion>10.0.16</RuntimeLensExtensionsVersion>
+    <RuntimeLensExtensionsVersion Condition="'$(TargetFramework)' == 'net11.0'">11.0.1</RuntimeLensExtensionsVersion>
+    <!-- OpenTelemetry's .NET Standard assets require the 11.0 extension packages. -->
+    <RuntimeLensExtensionsVersion Condition="'$(MSBuildProjectName)' == 'RuntimeLens.OpenTelemetry' And '$(TargetFramework)' == 'netstandard2.0'">11.0.1</RuntimeLensExtensionsVersion>
+
+    <!-- 1.20.1 is the last OpenTelemetry release that ships (and supports) net8.0/net9.0 assets. -->
+    <RuntimeLensOpenTelemetryVersion>1.22.0</RuntimeLensOpenTelemetryVersion>
+    <RuntimeLensOpenTelemetryVersion Condition="'$(TargetFramework)' == 'net8.0' Or '$(TargetFramework)' == 'net9.0'">1.20.1</RuntimeLensOpenTelemetryVersion>
+
+    <RuntimeLensSqlClientVersion>8.0.0</RuntimeLensSqlClientVersion>
+    <RuntimeLensSqlClientVersion Condition="'$(TargetFramework)' == 'net8.0' Or '$(TargetFramework)' == 'net9.0'">7.1.2</RuntimeLensSqlClientVersion>
+
+    <RuntimeLensEfCoreVersion>10.0.16</RuntimeLensEfCoreVersion>
+    <RuntimeLensEfCoreVersion Condition="'$(TargetFramework)' == 'net8.0'">8.0.34</RuntimeLensEfCoreVersion>
+    <RuntimeLensEfCoreVersion Condition="'$(TargetFramework)' == 'net9.0'">9.0.23</RuntimeLensEfCoreVersion>
+    <RuntimeLensEfCoreVersion Condition="'$(TargetFramework)' == 'net11.0'">11.0.1</RuntimeLensEfCoreVersion>
+  </PropertyGroup>
+
   <ItemGroup>
     <!-- .NET Standard 2.0 Compatibility -->
-    <PackageVersion Include="Microsoft.Bcl.AsyncInterfaces" Version="10.0.15" />
+    <PackageVersion Include="Microsoft.Bcl.AsyncInterfaces" Version="$(RuntimeLensExtensionsVersion)" />
     <PackageVersion Include="System.Threading.Tasks.Extensions" Version="4.6.3" />
-    <PackageVersion Include="System.Threading.Channels" Version="10.0.15" />
+    <PackageVersion Include="System.Threading.Channels" Version="$(RuntimeLensExtensionsVersion)" />
 
-    <!-- Microsoft Extensions (.NET 10 Servicing) -->
-    <PackageVersion Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="10.0.15" />
-    <PackageVersion Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.15" />
-    <PackageVersion Include="Microsoft.Extensions.Options" Version="10.0.15" />
+    <!-- Microsoft Extensions -->
+    <PackageVersion Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="$(RuntimeLensExtensionsVersion)" />
+    <PackageVersion Include="Microsoft.Extensions.Hosting.Abstractions" Version="$(RuntimeLensExtensionsVersion)" />
+    <PackageVersion Include="Microsoft.Extensions.Logging.Abstractions" Version="$(RuntimeLensExtensionsVersion)" />
+    <PackageVersion Include="Microsoft.Extensions.Options" Version="$(RuntimeLensExtensionsVersion)" />
 
-    <!-- Core Diagnostics & Serialization (.NET 10 Servicing) -->
-    <PackageVersion Include="System.Diagnostics.DiagnosticSource" Version="10.0.15" />
-    <PackageVersion Include="System.Text.Json" Version="10.0.15" />
+    <!-- Core Diagnostics & Serialization -->
+    <PackageVersion Include="System.Diagnostics.DiagnosticSource" Version="$(RuntimeLensExtensionsVersion)" />
+    <PackageVersion Include="System.Text.Json" Version="$(RuntimeLensExtensionsVersion)" />
 
-    <!-- SQLite Persistent Storage -->
-    <PackageVersion Include="Microsoft.Data.Sqlite.Core" Version="10.0.15" />
-    <PackageVersion Include="SQLitePCLRaw.bundle_e_sqlite3" Version="2.1.13" />
+    <!-- Persistent Storage Providers -->
+    <PackageVersion Include="Microsoft.Data.Sqlite.Core" Version="$(RuntimeLensExtensionsVersion)" />
+    <PackageVersion Include="SQLitePCLRaw.bundle_e_sqlite3" Version="3.0.5" />
+    <PackageVersion Include="Npgsql" Version="10.0.4" />
+    <!-- SqlClient 8.0 ships .NET assets for net10.0 and later only. -->
+    <PackageVersion Include="Microsoft.Data.SqlClient" Version="$(RuntimeLensSqlClientVersion)" />
+    <PackageVersion Include="Microsoft.Bcl.Cryptography" Version="$(RuntimeLensExtensionsVersion)" />
+    <PackageVersion Include="Oracle.ManagedDataAccess.Core" Version="23.26.401" />
 
     <!-- Optional Integrations -->
-    <PackageVersion Include="Microsoft.EntityFrameworkCore.Relational" Version="8.0.13" Condition="'$(TargetFramework)' == 'net8.0'" />
-    <PackageVersion Include="Microsoft.EntityFrameworkCore.Relational" Version="9.0.2" Condition="'$(TargetFramework)' == 'net9.0'" />
-    <PackageVersion Include="Microsoft.EntityFrameworkCore.Relational" Version="10.0.15" Condition="'$(TargetFramework)' == 'net10.0'" />
-    <PackageVersion Include="Microsoft.EntityFrameworkCore.Sqlite" Version="10.0.15" />
-    <PackageVersion Include="StackExchange.Redis" Version="3.5.0" />
-    <PackageVersion Include="OpenTelemetry" Version="1.15.3" />
-    <PackageVersion Include="OpenTelemetry.Exporter.OpenTelemetryProtocol" Version="1.15.3" />
-    <PackageVersion Include="OpenTelemetry.Extensions.Hosting" Version="1.15.3" />
+    <PackageVersion Include="Microsoft.EntityFrameworkCore.Relational" Version="$(RuntimeLensEfCoreVersion)" />
+    <PackageVersion Include="Microsoft.EntityFrameworkCore.Sqlite" Version="$(RuntimeLensEfCoreVersion)" />
+    <PackageVersion Include="StackExchange.Redis" Version="3.6.0" />
+    <PackageVersion Include="Confluent.Kafka" Version="2.16.0" />
+    <PackageVersion Include="OpenTelemetry" Version="$(RuntimeLensOpenTelemetryVersion)" />
+    <PackageVersion Include="OpenTelemetry.Exporter.OpenTelemetryProtocol" Version="$(RuntimeLensOpenTelemetryVersion)" />
+    <PackageVersion Include="OpenTelemetry.Extensions.Hosting" Version="$(RuntimeLensOpenTelemetryVersion)" />
 
     <!-- Testing & Benchmarking Frameworks -->
     <PackageVersion Include="AwesomeAssertions" Version="9.6.0" />
     <PackageVersion Include="BenchmarkDotNet" Version="0.15.8" />
-    <PackageVersion Include="Microsoft.AspNetCore.Mvc.Testing" Version="10.0.15" />
-    <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="18.12.0" />
+    <PackageVersion Include="Microsoft.AspNetCore.Mvc.Testing" Version="$(RuntimeLensExtensionsVersion)" />
+    <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
     <PackageVersion Include="xunit.runner.visualstudio" Version="4.0.2" />
     <PackageVersion Include="xunit.v3" Version="4.0.4" />
   </ItemGroup>

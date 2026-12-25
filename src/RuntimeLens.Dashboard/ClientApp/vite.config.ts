@@ -1,33 +1,26 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
+import tailwindcss from '@tailwindcss/vite';
 import path from 'node:path';
 
+// The dashboard is embedded into the assembly as one script and one style sheet with fixed names.
 export default defineConfig({
-  plugins: [react()],
-  define: {
-    'process.env.NODE_ENV': JSON.stringify('production'),
-  },
+  plugins: [react(), tailwindcss()],
   build: {
-    outDir: path.resolve(__dirname, '../Assets'),
+    outDir: path.resolve(import.meta.dirname, '../Assets'),
     emptyOutDir: false,
     cssCodeSplit: false,
     sourcemap: false,
-    minify: 'esbuild',
-    target: 'es2020',
-    rollupOptions: {
-      input: path.resolve(__dirname, 'src/main.tsx'),
+    target: 'es2022',
+    chunkSizeWarningLimit: 1500,
+    rolldownOptions: {
+      input: path.resolve(import.meta.dirname, 'src/main.tsx'),
       output: {
         format: 'iife',
         name: 'RuntimeLensDashboardApp',
         entryFileNames: 'app.js',
-        assetFileNames: (assetInfo) => {
-          const names = assetInfo.names ?? [];
-          if (names.some((n) => n.endsWith('.css')) || assetInfo.name?.endsWith('.css')) {
-            return 'styles.css';
-          }
-          return '[name][extname]';
-        },
-        inlineDynamicImports: true,
+        assetFileNames: (asset) => (asset.names.some((name) => name.endsWith('.css')) ? 'styles.css' : '[name][extname]'),
+        codeSplitting: false,
       },
     },
   },

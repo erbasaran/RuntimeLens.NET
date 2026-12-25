@@ -2,8 +2,10 @@ using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization.Metadata;
 using RuntimeLens.Abstractions;
 using RuntimeLens.Abstractions.Models;
+using RuntimeLens.Analytics;
 using RuntimeLens.Exporters;
 using RuntimeLens.Options;
 using RuntimeLens.Utils;
@@ -14,7 +16,7 @@ namespace RuntimeLens.Storage;
 /// Append-only, NativeAOT-safe JSON Lines (JSONL) persistent storage provider with batched writes,
 /// automatic file size rotation, archive pruning, atomic dashboard/user persistence, and audit trail support.
 /// </summary>
-public class JsonLinesStorageProvider : IRuntimeLensStore, IRuntimeLensUserStore, INotificationConfigStore, IDisposable
+public class JsonLinesStorageProvider : IRuntimeLensStore, IRuntimeLensUserStore, INotificationConfigStore, ISpanRollupStore, IServiceLinkStore, IMetricNameStore, IDisposable
 {
     private readonly InMemoryStorageProvider _memory;
     private readonly string _traceFilePath;
@@ -30,6 +32,14 @@ public class JsonLinesStorageProvider : IRuntimeLensStore, IRuntimeLensUserStore
     private readonly ConcurrentDictionary<string, DashboardUser> _users = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentQueue<DashboardAuditEntry> _auditEntries = new();
     private bool _disposed;
+
+    private const int LoadChunkSize = 1000;
+
+    /// <summary>Lines kept per file while the disk cannot be written. After that, the oldest are given up.</summary>
+    private const int MaxPendingChars = 8 * 1024 * 1024;
+
+    private readonly Dictionary<string, StringBuilder> _pendingLines = new(StringComparer.Ordinal);
+    private IReadOnlyList<LogRecord>? _failedLogs;
 
     public string ProviderName => "JsonLines";
 
@@ -65,21 +75,25 @@ public class JsonLinesStorageProvider : IRuntimeLensStore, IRuntimeLensUserStore
         {
             if (File.Exists(_traceFilePath))
             {
-                var loadedTraces = new List<TraceSnapshot>();
+                // Load in chunks: the ring buffer keeps only the newest spans, so large files must not be held in memory at once.
+                var loadedTraces = new List<TraceSnapshot>(LoadChunkSize);
                 foreach (var line in File.ReadLines(_traceFilePath))
                 {
                     if (string.IsNullOrWhiteSpace(line)) continue;
                     try
                     {
                         var snapshot = JsonSerializer.Deserialize(line, RuntimeLensJsonContext.Default.TraceSnapshot);
-                        if (snapshot != null && !string.IsNullOrEmpty(snapshot.TraceId) && !NoiseFilter.IsNoisePath(snapshot.OperationName))
-                        {
-                            loadedTraces.Add(snapshot);
-                        }
+                        if (snapshot != null) loadedTraces.Add(snapshot);
                     }
                     catch
                     {
                         // Ignore corrupted individual lines during startup load
+                    }
+
+                    if (loadedTraces.Count >= LoadChunkSize)
+                    {
+                        _memory.StoreTracesBatchAsync(loadedTraces).AsTask().GetAwaiter().GetResult();
+                        loadedTraces.Clear();
                     }
                 }
 
@@ -91,7 +105,7 @@ public class JsonLinesStorageProvider : IRuntimeLensStore, IRuntimeLensUserStore
 
             if (File.Exists(_logFilePath))
             {
-                var loadedLogs = new List<LogRecord>();
+                var loadedLogs = new List<LogRecord>(LoadChunkSize);
                 foreach (var line in File.ReadLines(_logFilePath))
                 {
                     if (string.IsNullOrWhiteSpace(line)) continue;
@@ -103,6 +117,12 @@ public class JsonLinesStorageProvider : IRuntimeLensStore, IRuntimeLensUserStore
                     catch
                     {
                         // Ignore corrupted lines
+                    }
+
+                    if (loadedLogs.Count >= LoadChunkSize)
+                    {
+                        _memory.StoreLogsBatchAsync(loadedLogs).AsTask().GetAwaiter().GetResult();
+                        loadedLogs.Clear();
                     }
                 }
 
@@ -177,10 +197,7 @@ public class JsonLinesStorageProvider : IRuntimeLensStore, IRuntimeLensUserStore
 
     public ValueTask StoreAsync(TraceSnapshot snapshot, CancellationToken cancellationToken = default)
     {
-        if (snapshot is null || string.IsNullOrEmpty(snapshot.TraceId) || NoiseFilter.IsNoisePath(snapshot.OperationName))
-            return default;
-
-        return StoreTracesBatchAsync(new[] { snapshot }, cancellationToken);
+        return snapshot is null ? default : StoreTracesBatchAsync(new[] { snapshot }, cancellationToken);
     }
 
     public async ValueTask StoreTracesBatchAsync(IReadOnlyList<TraceSnapshot> snapshots, CancellationToken cancellationToken = default)
@@ -191,16 +208,13 @@ public class JsonLinesStorageProvider : IRuntimeLensStore, IRuntimeLensUserStore
         for (var i = 0; i < snapshots.Count; i++)
         {
             var s = snapshots[i];
-            if (s != null && !string.IsNullOrEmpty(s.TraceId) && !NoiseFilter.IsNoisePath(s.OperationName))
+            if (_memory.Add(s))
             {
                 valid.Add(s);
             }
         }
 
-        if (valid.Count == 0) return;
-
-        await _memory.StoreTracesBatchAsync(valid, cancellationToken).ConfigureAwait(false);
-
+        // Spans of a repeated batch are known already. Their lines may still be waiting for the disk, though.
         var sb = new StringBuilder(valid.Count * 512);
         for (var i = 0; i < valid.Count; i++)
         {
@@ -214,28 +228,45 @@ public class JsonLinesStorageProvider : IRuntimeLensStore, IRuntimeLensUserStore
     {
         if (logs is null || logs.Count == 0) return;
 
-        await _memory.StoreLogsBatchAsync(logs, cancellationToken).ConfigureAwait(false);
+        var sb = new StringBuilder();
 
-        var sb = new StringBuilder(logs.Count * 256);
-        for (var i = 0; i < logs.Count; i++)
+        // The pipeline repeats a batch that could not be written. It is in memory and in the pending lines already.
+        if (!ReferenceEquals(logs, _failedLogs))
         {
-            if (logs[i] is null) continue;
-            sb.AppendLine(JsonSerializer.Serialize(logs[i], RuntimeLensJsonContext.Default.LogRecord));
+            await _memory.StoreLogsBatchAsync(logs, cancellationToken).ConfigureAwait(false);
+            for (var i = 0; i < logs.Count; i++)
+            {
+                if (logs[i] is null) continue;
+                sb.AppendLine(JsonSerializer.Serialize(logs[i], RuntimeLensJsonContext.Default.LogRecord));
+            }
         }
 
-        if (sb.Length > 0)
+        try
         {
             await AppendWithRotationAsync(_logFilePath, sb.ToString(), cancellationToken).ConfigureAwait(false);
+            _failedLogs = null;
+        }
+        catch
+        {
+            _failedLogs = logs;
+            throw;
         }
     }
 
+    /// <summary>
+    /// Appends lines to a file. When the disk is full or the file is locked, the lines are kept for the next attempt and the error is
+    /// reported to the caller, so that it shows up in the statistics and in the log of the application.
+    /// </summary>
     private async Task AppendWithRotationAsync(string filePath, string content, CancellationToken cancellationToken)
     {
         if (_disposed) return;
 
+        await _fileLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            await _fileLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            if (_pendingLines.TryGetValue(filePath, out var pending)) content = pending.Append(content).ToString();
+            if (content.Length == 0) return;
+
             try
             {
                 var dir = Path.GetDirectoryName(filePath);
@@ -244,30 +275,51 @@ public class JsonLinesStorageProvider : IRuntimeLensStore, IRuntimeLensUserStore
                     Directory.CreateDirectory(dir);
                 }
 
-                if (_enableRotation && File.Exists(filePath))
+                if (_enableRotation && File.Exists(filePath) && new FileInfo(filePath).Length >= _maxFileSizeBytes)
                 {
-                    var info = new FileInfo(filePath);
-                    if (info.Length >= _maxFileSizeBytes)
-                    {
-                        RotateFileLocked(filePath);
-                    }
+                    RotateFileLocked(filePath);
                 }
 
-#if NETCOREAPP2_1_OR_GREATER || NETSTANDARD2_1_OR_GREATER
-                await File.AppendAllTextAsync(filePath, content, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
-#else
-                await Task.Run(() => File.AppendAllText(filePath, content, Encoding.UTF8), cancellationToken).ConfigureAwait(false);
-#endif
+                await AppendAllAsync(filePath, Encoding.UTF8.GetBytes(content)).ConfigureAwait(false);
+                _pendingLines.Remove(filePath);
             }
-            finally
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                _fileLock.Release();
+                KeepPending(filePath, content);
+                throw;
             }
         }
-        catch
+        finally
         {
-            // Isolate disk errors so host app never fails
+            _fileLock.Release();
         }
+    }
+
+    private static async Task AppendAllAsync(string filePath, byte[] bytes)
+    {
+        using var stream = new FileStream(filePath, FileMode.OpenOrCreate, FileAccess.Write, FileShare.Read, 4096, useAsync: true);
+        var start = stream.Seek(0, SeekOrigin.End);
+        try
+        {
+            await stream.WriteAsync(bytes, 0, bytes.Length).ConfigureAwait(false);
+            await stream.FlushAsync().ConfigureAwait(false);
+        }
+        catch (IOException)
+        {
+            // Remove what was written, otherwise the next attempt would continue in the middle of a line.
+            stream.SetLength(start);
+            throw;
+        }
+    }
+
+    private void KeepPending(string filePath, string content)
+    {
+        if (content.Length > MaxPendingChars)
+        {
+            var firstLine = content.IndexOf('\n', content.Length - MaxPendingChars) + 1;
+            content = firstLine > 0 ? content.Substring(firstLine) : string.Empty;
+        }
+        _pendingLines[filePath] = new StringBuilder(content);
     }
 
     private void RotateFileLocked(string filePath)
@@ -324,6 +376,12 @@ public class JsonLinesStorageProvider : IRuntimeLensStore, IRuntimeLensUserStore
     public ValueTask<IReadOnlyList<TraceSnapshot>> GetTracesInRangeAsync(DateTime? fromUtc, DateTime? toUtc, string? serviceName = null, string? environment = null, string? instanceId = null, int limit = 5000, CancellationToken cancellationToken = default)
         => _memory.GetTracesInRangeAsync(fromUtc, toUtc, serviceName, environment, instanceId, limit, cancellationToken);
 
+    public ValueTask<IReadOnlyList<SpanRollup>> QuerySpanRollupsAsync(SpanRollupQuery query, CancellationToken cancellationToken = default)
+        => _memory.QuerySpanRollupsAsync(query, cancellationToken);
+
+    public ValueTask<IReadOnlyList<ServiceLink>> GetServiceLinksAsync(DateTime fromUtc, DateTime toUtc, CancellationToken cancellationToken = default)
+        => _memory.GetServiceLinksAsync(fromUtc, toUtc, cancellationToken);
+
     public ValueTask<IReadOnlyList<TraceSnapshot>> SearchTracesAsync(string query, CancellationToken cancellationToken = default)
         => _memory.SearchTracesAsync(query, cancellationToken);
 
@@ -338,6 +396,9 @@ public class JsonLinesStorageProvider : IRuntimeLensStore, IRuntimeLensUserStore
 
     public ValueTask<IReadOnlyList<string>> GetMetricNamesAsync(CancellationToken cancellationToken = default)
         => _memory.GetMetricNamesAsync(cancellationToken);
+
+    ValueTask<IReadOnlyList<string>> IMetricNameStore.GetMetricNamesAsync(IReadOnlyCollection<string> serviceNames, CancellationToken cancellationToken)
+        => ((IMetricNameStore)_memory).GetMetricNamesAsync(serviceNames, cancellationToken);
 
     public ValueTask StoreRuntimeSnapshotsBatchAsync(IReadOnlyList<RuntimeMetricsSnapshot> snapshots, CancellationToken cancellationToken = default)
         => _memory.StoreRuntimeSnapshotsBatchAsync(snapshots, cancellationToken);
@@ -378,39 +439,38 @@ public class JsonLinesStorageProvider : IRuntimeLensStore, IRuntimeLensUserStore
 
     private async Task PersistDashboardsAtomicallyAsync(CancellationToken cancellationToken)
     {
-        if (_disposed) return;
+        var all = (await _memory.GetDashboardsAsync(cancellationToken).ConfigureAwait(false)).ToList();
+        await WriteDocumentAsync(_dashboardsFilePath, all, RuntimeLensJsonContext.Default.ListDashboardDefinition, cancellationToken).ConfigureAwait(false);
+    }
 
+    /// <summary>
+    /// Replaces a file as a whole. The new version is complete before the old one goes away, so a crash never leaves a damaged file.
+    /// Errors are reported: whoever saves a user or a dashboard has to know that it will be gone after a restart.
+    /// </summary>
+    private async Task WriteDocumentAsync<T>(string filePath, T value, JsonTypeInfo<T> typeInfo, CancellationToken cancellationToken)
+    {
+        if (_disposed) return;
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(value, typeInfo);
+
+        await _fileLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            var all = (await _memory.GetDashboardsAsync(cancellationToken).ConfigureAwait(false)).ToList();
-            var json = JsonSerializer.Serialize(all, RuntimeLensJsonContext.Default.ListDashboardDefinition);
-            var tempFile = _dashboardsFilePath + ".tmp";
+            var dir = Path.GetDirectoryName(filePath);
+            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
 
-            await _fileLock.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try
+            var tempFile = filePath + ".tmp";
+            using (var stream = new FileStream(tempFile, FileMode.Create, FileAccess.Write, FileShare.None, 4096, useAsync: true))
             {
-                var dir = Path.GetDirectoryName(_dashboardsFilePath);
-                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
-                {
-                    Directory.CreateDirectory(dir);
-                }
+                await stream.WriteAsync(bytes, 0, bytes.Length, CancellationToken.None).ConfigureAwait(false);
+                await stream.FlushAsync(CancellationToken.None).ConfigureAwait(false);
+            }
 
-#if NETCOREAPP2_1_OR_GREATER || NETSTANDARD2_1_OR_GREATER
-                await File.WriteAllTextAsync(tempFile, json, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
-#else
-                await Task.Run(() => File.WriteAllText(tempFile, json, Encoding.UTF8), cancellationToken).ConfigureAwait(false);
-#endif
-                if (File.Exists(_dashboardsFilePath)) File.Delete(_dashboardsFilePath);
-                File.Move(tempFile, _dashboardsFilePath);
-            }
-            finally
-            {
-                _fileLock.Release();
-            }
+            if (File.Exists(filePath)) File.Replace(tempFile, filePath, destinationBackupFileName: null);
+            else File.Move(tempFile, filePath);
         }
-        catch
+        finally
         {
-            // Ignore persistence failure
+            _fileLock.Release();
         }
     }
 
@@ -480,37 +540,9 @@ public class JsonLinesStorageProvider : IRuntimeLensStore, IRuntimeLensUserStore
         return false;
     }
 
-    private async Task PersistUsersAtomicallyAsync(CancellationToken cancellationToken)
-    {
-        if (_disposed) return;
-        try
-        {
-            var all = _users.Values.OrderByDescending(u => u.IsRoot).ThenBy(u => u.CreatedAtUtc).ToList();
-            var json = JsonSerializer.Serialize(all, RuntimeLensJsonContext.Default.ListDashboardUser);
-            var tempFile = _usersFilePath + ".tmp";
-
-            await _fileLock.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try
-            {
-                var dir = Path.GetDirectoryName(_usersFilePath);
-                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
-#if NETCOREAPP2_1_OR_GREATER || NETSTANDARD2_1_OR_GREATER
-                await File.WriteAllTextAsync(tempFile, json, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
-#else
-                await Task.Run(() => File.WriteAllText(tempFile, json, Encoding.UTF8), cancellationToken).ConfigureAwait(false);
-#endif
-                if (File.Exists(_usersFilePath)) File.Delete(_usersFilePath);
-                File.Move(tempFile, _usersFilePath);
-            }
-            finally
-            {
-                _fileLock.Release();
-            }
-        }
-        catch
-        {
-        }
-    }
+    private Task PersistUsersAtomicallyAsync(CancellationToken cancellationToken)
+        => WriteDocumentAsync(
+            _usersFilePath, _users.Values.OrderByDescending(u => u.IsRoot).ThenBy(u => u.CreatedAtUtc).ToList(), RuntimeLensJsonContext.Default.ListDashboardUser, cancellationToken);
 
     public async ValueTask StoreAuditEntryAsync(DashboardAuditEntry entry, CancellationToken cancellationToken = default)
     {
@@ -522,7 +554,14 @@ public class JsonLinesStorageProvider : IRuntimeLensStore, IRuntimeLensUserStore
         while (_auditEntries.Count > 20_000) _auditEntries.TryDequeue(out _);
 
         var line = JsonSerializer.Serialize(entry, RuntimeLensJsonContext.Default.DashboardAuditEntry) + "\n";
-        await AppendWithRotationAsync(_auditFilePath, line, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await AppendWithRotationAsync(_auditFilePath, line, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // The line is written together with the next one. Signing in must stay possible while the disk is full.
+        }
     }
 
     public ValueTask<AlertNotificationSettings?> GetNotificationSettingsAsync(CancellationToken cancellationToken = default)
@@ -533,33 +572,7 @@ public class JsonLinesStorageProvider : IRuntimeLensStore, IRuntimeLensUserStore
         if (_disposed || settings is null) return;
         settings.UpdatedAtUtc = DateTime.UtcNow;
         await _memory.SaveNotificationSettingsAsync(settings, cancellationToken).ConfigureAwait(false);
-
-        try
-        {
-            await _fileLock.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try
-            {
-                var dir = Path.GetDirectoryName(_notificationsFilePath);
-                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
-
-                var json = JsonSerializer.Serialize(settings, RuntimeLensJsonContext.Default.AlertNotificationSettings);
-                var tempFile = _notificationsFilePath + ".tmp";
-#if NETCOREAPP2_1_OR_GREATER || NETSTANDARD2_1_OR_GREATER
-                await File.WriteAllTextAsync(tempFile, json, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
-#else
-                await Task.Run(() => File.WriteAllText(tempFile, json, Encoding.UTF8), cancellationToken).ConfigureAwait(false);
-#endif
-                if (File.Exists(_notificationsFilePath)) File.Delete(_notificationsFilePath);
-                File.Move(tempFile, _notificationsFilePath);
-            }
-            finally
-            {
-                _fileLock.Release();
-            }
-        }
-        catch
-        {
-        }
+        await WriteDocumentAsync(_notificationsFilePath, settings, RuntimeLensJsonContext.Default.AlertNotificationSettings, cancellationToken).ConfigureAwait(false);
     }
 
     public ValueTask<PagedQueryResult<DashboardAuditEntry>> QueryAuditEntriesAsync(AuditQueryOptions queryOptions, CancellationToken cancellationToken = default)

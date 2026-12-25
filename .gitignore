@@ -20,3 +20,7 @@ artifacts/
 node_modules/
 BenchmarkDotNet.Artifacts/
 .env
+
+# Telemetry written by the samples
+samples/**/data/
+samples/**/keys/

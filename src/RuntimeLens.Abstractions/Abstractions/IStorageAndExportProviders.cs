@@ -9,6 +9,9 @@ public sealed class PagedQueryResult<T>
 {
     public IReadOnlyList<T> Items { get; set; } = Array.Empty<T>();
     public int TotalCount { get; set; }
+
+    /// <summary><c>true</c> when more rows match than <see cref="TotalCount"/> states, because the store stopped counting.</summary>
+    public bool IsTotalCapped { get; set; }
     public int Page { get; set; } = 1;
     public int PageSize { get; set; } = 25;
     public int TotalPages => PageSize > 0 ? (int)Math.Ceiling((double)TotalCount / PageSize) : 0;
@@ -31,6 +34,16 @@ public sealed class TraceQueryOptions
     public string InstanceId { get; set; } = string.Empty;
     public string Endpoint { get; set; } = string.Empty;
     public bool IncludeChildSpans { get; set; }
+
+    /// <summary>When not <c>null</c>, only spans of the listed services are returned. An empty list matches nothing.</summary>
+    public IReadOnlyCollection<string>? AllowedServices { get; set; }
+
+    /// <summary>Filters by normalized dependency system such as <c>postgresql</c> or <c>rabbitmq</c>.</summary>
+    public string DependencySystem { get; set; } = string.Empty;
+
+    /// <summary>Filters by normalized dependency target (<c>host[:port]</c> or data source).</summary>
+    public string DependencyTarget { get; set; } = string.Empty;
+
     public string SortBy { get; set; } = "Date"; // "Date", "Duration", "Memory"
     public bool SortDescending { get; set; } = true;
     public int Page { get; set; } = 1;

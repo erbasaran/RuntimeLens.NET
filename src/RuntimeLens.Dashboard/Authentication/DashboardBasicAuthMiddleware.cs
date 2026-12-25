@@ -7,8 +7,10 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
 using RuntimeLens.Abstractions.Models;
+using RuntimeLens.Dashboard.Middleware;
 using RuntimeLens.Dashboard.Options;
 using RuntimeLens.Dashboard.Security;
+using RuntimeLens.Options;
 using RuntimeLens.Utils;
 
 namespace RuntimeLens.Dashboard.Authentication;
@@ -25,19 +27,24 @@ public sealed class DashboardBasicAuthMiddleware
     private readonly IHostEnvironment? _environment;
     private readonly IAuthorizationService? _authorizationService;
     private readonly DashboardAuthService? _authService;
+    private readonly RuntimeLensOptions? _runtimeOptions;
+    private readonly DashboardRateLimiter _failureLimiter;
 
     public DashboardBasicAuthMiddleware(
         RequestDelegate next,
         IOptions<DashboardOptions> options,
         IHostEnvironment? environment = null,
         IAuthorizationService? authorizationService = null,
-        DashboardAuthService? authService = null)
+        DashboardAuthService? authService = null,
+        IOptions<RuntimeLensOptions>? runtimeOptions = null)
     {
         _next = next ?? throw new ArgumentNullException(nameof(next));
         _options = options?.Value ?? new DashboardOptions();
         _environment = environment;
         _authorizationService = authorizationService;
         _authService = authService;
+        _runtimeOptions = runtimeOptions?.Value;
+        _failureLimiter = authService?.BasicFailureLimiter ?? new DashboardRateLimiter(_options.Authentication.LoginRateLimitPerMinute);
     }
 
     public async Task InvokeAsync(HttpContext context)
@@ -55,7 +62,7 @@ public sealed class DashboardBasicAuthMiddleware
         var relativePath = path.Length > routePrefix.Length ? path.Substring(routePrefix.Length) : string.Empty;
 
         // Pass telemetry batch ingestion route through to MapRuntimeLensIngestion (which enforces its own API key / policy)
-        if (relativePath.Equals("/ingest", StringComparison.OrdinalIgnoreCase))
+        if (relativePath.Equals("/ingest", StringComparison.OrdinalIgnoreCase) || _runtimeOptions?.Filters.IsIngestionPath(path) == true)
         {
             await _next(context).ConfigureAwait(false);
             return;
@@ -65,7 +72,7 @@ public sealed class DashboardBasicAuthMiddleware
         var userMgmtActive = _authService?.IsUserManagementActive == true;
 
         // Embedded static UI assets (CSS/JS/icon) contain no telemetry and are needed by both Login and Public views
-        if (isGetOrHead && IsStaticAssetPath(relativePath) && (_options.PublicDashboards.Enabled || userMgmtActive))
+        if (isGetOrHead && DashboardAssets.IsAssetPath(relativePath) && (_options.PublicDashboards.Enabled || userMgmtActive))
         {
             await _next(context).ConfigureAwait(false);
             return;
@@ -131,7 +138,21 @@ public sealed class DashboardBasicAuthMiddleware
 
             if (hasAuthorizationHeader)
             {
-                authenticatedUser = await ValidatePersistentBasicAuthAsync(context, _authService).ConfigureAwait(false);
+                if (TryReadBasicCredentials(context, out var username, out var password))
+                {
+                    if (await RefuseAfterTooManyFailuresAsync(context).ConfigureAwait(false)) return;
+
+                    authenticatedUser = await _authService.AuthenticateCredentialsAsync(username, password, context.RequestAborted).ConfigureAwait(false);
+                    if (authenticatedUser != null)
+                    {
+                        DashboardAuthService.AttachPrincipal(context, authenticatedUser, authenticationType: "Basic");
+                    }
+                    else
+                    {
+                        await RecordFailureAsync(context, username).ConfigureAwait(false);
+                    }
+                }
+
                 if (authenticatedUser is null && !hasPolicy && !hasRoleRestriction)
                 {
                     WriteUnauthorizedBasic(context);
@@ -193,10 +214,12 @@ public sealed class DashboardBasicAuthMiddleware
                     await context.Response.WriteAsync("{\"error\":\"Insufficient RuntimeLens dashboard role permissions.\"}", context.RequestAborted).ConfigureAwait(false);
                     return;
                 }
+                if (!HasPersistentRolePermission(authenticatedUser, RoleLevel.Admin)) context.Items[DashboardAuthService.IsAdministratorItemKey] = false;
             }
 
             if (hasRoleRestriction)
             {
+                if (!IsUserInRequiredRole(context, access, RoleLevel.Admin)) context.Items[DashboardAuthService.IsAdministratorItemKey] = false;
                 var requiredLevel = DetermineRequiredRoleLevel(relativePath, context.Request.Method);
                 if (!IsUserInRequiredRole(context, access, requiredLevel))
                 {
@@ -214,7 +237,20 @@ public sealed class DashboardBasicAuthMiddleware
         // 3. Classic Basic Authentication (used with InMemory storage or standalone middleware tests)
         if (hasBasicAuth)
         {
-            if (ValidateBasicAuth(context))
+            if (!hasPolicy && !hasRoleRestriction && DashboardAuthService.UsesDefaultPassword(_options.Authentication, _environment))
+            {
+                context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                context.Response.ContentType = "application/json";
+                await context.Response.WriteAsync(
+                    "{\"error\":\"RuntimeLens Dashboard is locked: set DashboardOptions.Authentication.Password to a password of your own. The default is only accepted in the Development environment.\"}",
+                    context.RequestAborted).ConfigureAwait(false);
+                return;
+            }
+
+            var hasCredentials = TryReadBasicCredentials(context, out var username, out var password);
+            if (hasCredentials && await RefuseAfterTooManyFailuresAsync(context).ConfigureAwait(false)) return;
+
+            if (hasCredentials && IsConfiguredAccount(context, username, password))
             {
                 if (!hasPolicy && !hasRoleRestriction)
                 {
@@ -224,6 +260,7 @@ public sealed class DashboardBasicAuthMiddleware
             }
             else if (!hasPolicy && !hasRoleRestriction)
             {
+                if (hasCredentials) await RecordFailureAsync(context, username).ConfigureAwait(false);
                 WriteUnauthorizedBasic(context);
                 await context.Response.WriteAsync("Unauthorized", context.RequestAborted).ConfigureAwait(false);
                 return;
@@ -256,6 +293,7 @@ public sealed class DashboardBasicAuthMiddleware
                 return;
             }
 
+            if (!IsUserInRequiredRole(context, access, RoleLevel.Admin)) context.Items[DashboardAuthService.IsAdministratorItemKey] = false;
             var requiredLevel = DetermineRequiredRoleLevel(relativePath, context.Request.Method);
             if (!IsUserInRequiredRole(context, access, requiredLevel))
             {
@@ -269,75 +307,65 @@ public sealed class DashboardBasicAuthMiddleware
         await _next(context).ConfigureAwait(false);
     }
 
-    private static async Task<DashboardUser?> ValidatePersistentBasicAuthAsync(HttpContext context, DashboardAuthService authService)
+    private static bool TryReadBasicCredentials(HttpContext context, out string username, out string password)
     {
-        if (!context.Request.Headers.TryGetValue("Authorization", out var authHeader) ||
-            !AuthenticationHeaderValue.TryParse(authHeader, out var headerValue) ||
-            !"Basic".Equals(headerValue.Scheme, StringComparison.OrdinalIgnoreCase) ||
-            string.IsNullOrWhiteSpace(headerValue.Parameter))
-        {
-            return null;
-        }
-
-        string decoded;
-        try
-        {
-            decoded = Encoding.UTF8.GetString(Convert.FromBase64String(headerValue.Parameter));
-        }
-        catch (FormatException)
-        {
-            return null;
-        }
-
-        var credentials = decoded.Split(':', 2);
-        if (credentials.Length != 2)
-        {
-            return null;
-        }
-
-        var user = await authService.AuthenticateCredentialsAsync(credentials[0], credentials[1], context.RequestAborted).ConfigureAwait(false);
-        if (user is null)
-        {
-            return null;
-        }
-
-        DashboardAuthService.AttachPrincipal(context, user, authenticationType: "Basic");
-        return user;
-    }
-
-    private bool ValidateBasicAuth(HttpContext context)
-    {
-        if (!context.Request.Headers.TryGetValue("Authorization", out var authHeader) ||
-            !AuthenticationHeaderValue.TryParse(authHeader, out var headerValue) ||
-            !"Basic".Equals(headerValue.Scheme, StringComparison.OrdinalIgnoreCase) ||
-            string.IsNullOrWhiteSpace(headerValue.Parameter))
+        username = password = string.Empty;
+        if (!AuthenticationHeaderValue.TryParse(context.Request.Headers["Authorization"], out var header) ||
+            !"Basic".Equals(header.Scheme, StringComparison.OrdinalIgnoreCase) ||
+            string.IsNullOrWhiteSpace(header.Parameter))
         {
             return false;
         }
 
         try
         {
-            var decoded = Encoding.UTF8.GetString(Convert.FromBase64String(headerValue.Parameter));
-            var credentials = decoded.Split(':', 2);
-            var valid = credentials.Length == 2 &&
-                        FixedTimeHashEquals(credentials[0], _options.Authentication.Username) &&
-                        FixedTimeHashEquals(credentials[1], _options.Authentication.Password);
-
-            if (valid && context.User?.Identity?.IsAuthenticated != true)
-            {
-                var identity = new ClaimsIdentity(
-                    new[] { new Claim(ClaimTypes.Name, credentials[0]) },
-                    authenticationType: "Basic");
-                context.User = new ClaimsPrincipal(identity);
-            }
-
-            return valid;
+            var credentials = Encoding.UTF8.GetString(Convert.FromBase64String(header.Parameter)).Split(':', 2);
+            if (credentials.Length != 2) return false;
+            (username, password) = (credentials[0], credentials[1]);
+            return true;
         }
         catch (FormatException)
         {
             return false;
         }
     }
+
+    private bool IsConfiguredAccount(HttpContext context, string username, string password)
+    {
+        // Both parts are always compared, so the duration does not tell which one is wrong.
+        var isUser = FixedTimeHashEquals(username, _options.Authentication.Username);
+        var isPassword = FixedTimeHashEquals(password, _options.Authentication.Password);
+        if (!isUser || !isPassword) return false;
+
+        if (context.User?.Identity?.IsAuthenticated != true)
+        {
+            context.User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, username)], authenticationType: "Basic"));
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Stops guessing. Correct credentials are refused as well while the limit is reached, otherwise guessing would go on unhindered.
+    /// </summary>
+    private async Task<bool> RefuseAfterTooManyFailuresAsync(HttpContext context)
+    {
+        if (!_failureLimiter.IsExhausted(GetClientKey(context))) return false;
+
+        context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+        context.Response.Headers["Retry-After"] = "60";
+        context.Response.ContentType = "application/json";
+        await context.Response.WriteAsync("{\"error\":\"Too many failed sign-in attempts. Please wait a minute and try again.\"}", context.RequestAborted).ConfigureAwait(false);
+        return true;
+    }
+
+    private async Task RecordFailureAsync(HttpContext context, string username)
+    {
+        _failureLimiter.Allow(GetClientKey(context));
+        if (_authService is null) return;
+        await _authService.RecordAuditAsync(context, "LoginFailed", username, "Invalid Basic authentication credentials", success: false, usernameOverride: username).ConfigureAwait(false);
+    }
+
+    private static string GetClientKey(HttpContext context) => "basic:" + (context.Connection.RemoteIpAddress?.ToString() ?? "local");
 
     private static void WriteUnauthorizedBasic(HttpContext context)
     {
@@ -402,12 +430,6 @@ public sealed class DashboardBasicAuthMiddleware
 
         return false;
     }
-
-    private static bool IsStaticAssetPath(string relativePath)
-        => relativePath.Equals("/assets/styles.css", StringComparison.OrdinalIgnoreCase) ||
-           relativePath.Equals("/assets/app.js", StringComparison.OrdinalIgnoreCase) ||
-           relativePath.Equals("/assets/icon.png", StringComparison.OrdinalIgnoreCase) ||
-           relativePath.Equals("/favicon.ico", StringComparison.OrdinalIgnoreCase);
 
     private static bool IsPublicDashboardPath(string relativePath)
         => relativePath.StartsWith("/public/", StringComparison.OrdinalIgnoreCase) ||

@@ -383,6 +383,69 @@ public class SqliteAndJsonlStorageTests : IDisposable
     }
 
     [Fact]
+    public async Task SqliteStorageProvider_DiskBudget_ShouldRemoveOnlyAsMuchAsNecessary()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var store = new SqliteStorageProvider(new SqliteStorageOptions { FilePath = Path.Combine(_tempDir, "budget.db"), EnableTimePartitioning = false, EnablePayloadCompression = false });
+        const int count = 6000;
+        var start = DateTime.UtcNow.AddMinutes(-30);
+        await store.StoreLogsBatchAsync(Enumerable.Range(0, count).Select(i => new LogRecord { TimestampUtc = start.AddMilliseconds(i * 200), Message = $"{i} {new string('x', 1000)}" }).ToList(), ct);
+
+        // Without a limit, the sweep only empties the write-ahead log.
+        await store.PurgeExpiredAsync(new RetentionPolicy { EnforceTimeRetention = false, EnforceRowCaps = false, MaxDiskBytes = 1024 * 1024 * 1024 }, ct);
+        var budget = (long)(new FileInfo(Path.Combine(_tempDir, "budget.db")).Length * 0.9);
+
+        await store.PurgeExpiredAsync(new RetentionPolicy { EnforceTimeRetention = false, EnforceRowCaps = false, MaxDiskBytes = budget, DiskLowWatermarkRatio = 0.98 }, ct);
+
+        var stats = await store.GetStorageStatsAsync(ct);
+        stats.EstimatedSizeBytes.Should().BeLessThanOrEqualTo(budget);
+        stats.LogCount.Should().BeInRange((long)(count * 0.75), (long)(count * 0.92));
+        (await store.QueryLogsAsync(new LogQueryOptions { PageSize = 1 }, ct)).Items[0].Message.Should().StartWith($"{count - 1} ");
+    }
+
+    [Fact]
+    public async Task SqliteStorageProvider_DiskBudget_ShouldNotDeleteTelemetryBecauseOfTheWriteAheadLog()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var store = new SqliteStorageProvider(Path.Combine(_tempDir, "walbudget.db"));
+        for (var batch = 0; batch < 40; batch++)
+        {
+            await store.StoreTracesBatchAsync(Enumerable.Range(0, 25).Select(i => new TraceSnapshot { TraceId = Guid.NewGuid().ToString("N"), OperationName = "GET /" }).ToList(), ct);
+        }
+
+        var logBytes = Directory.GetFiles(_tempDir, "walbudget*-wal").Sum(f => new FileInfo(f).Length);
+        logBytes.Should().BeGreaterThan(1024 * 1024);
+        var total = (await store.GetStorageStatsAsync(ct)).EstimatedSizeBytes;
+
+        await store.PurgeExpiredAsync(new RetentionPolicy { EnforceTimeRetention = false, EnforceRowCaps = false, MaxDiskBytes = total - logBytes / 4 }, ct);
+
+        var after = await store.GetStorageStatsAsync(ct);
+        after.TraceCount.Should().Be(1000);
+        after.EstimatedSizeBytes.Should().BeLessThan(total - logBytes / 4);
+    }
+
+    [Fact]
+    public async Task JsonLinesStorageProvider_LockedFile_ShouldReportTheErrorAndWriteTheLinesLater()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var path = Path.Combine(_tempDir, "locked.jsonl");
+        using (var store = new JsonLinesStorageProvider(new StorageOptions { FilePath = path }))
+        {
+            await store.StoreTracesBatchAsync([new TraceSnapshot { TraceId = "t", SpanId = "before", OperationName = "GET /" }], ct);
+            var batch = new[] { new TraceSnapshot { TraceId = "t", SpanId = "while-locked", OperationName = "GET /" } };
+            await using (new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                Func<Task> act = async () => await store.StoreTracesBatchAsync(batch, ct);
+                await act.Should().ThrowAsync<IOException>("the pipeline has to know that nothing was written");
+            }
+            await store.StoreTracesBatchAsync(batch, ct);
+        }
+
+        using var reloaded = new JsonLinesStorageProvider(new StorageOptions { FilePath = path });
+        (await reloaded.GetTracesAsync(10, cancellationToken: ct)).Select(t => t.SpanId).Should().BeEquivalentTo("before", "while-locked");
+    }
+
+    [Fact]
     public async Task JsonLinesStorageProvider_MaxDiskBytes_ShouldPruneOldestArchives()
     {
         var ct = TestContext.Current.CancellationToken;

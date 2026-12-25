@@ -1,6 +1,10 @@
-# Multi-stage Dockerfile for optional standalone RuntimeLens Central Log & Trace Collector.
+# Multi-stage Dockerfile for the optional standalone RuntimeLens Central Log & Trace Collector.
 # Zero Node.js required: Dashboard UI assets are pre-compiled and embedded inside RuntimeLens.Dashboard.
-FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+
+# One version for the SDK and the runtime image. It must match <TargetFramework> in CentralCollector.csproj.
+ARG DOTNET_VERSION=11.0
+
+FROM mcr.microsoft.com/dotnet/sdk:${DOTNET_VERSION} AS build
 WORKDIR /src
 
 COPY Directory.Build.props Directory.Packages.props global.json .editorconfig icon.png README.md ./
@@ -11,13 +15,14 @@ RUN dotnet restore samples/CentralCollector/CentralCollector.csproj
 RUN dotnet publish samples/CentralCollector/CentralCollector.csproj \
     -c Release \
     -p:GeneratePackageOnBuild=false \
+    -p:UseAppHost=false \
     -o /app/publish \
     --no-restore
 
-FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS runtime
+FROM mcr.microsoft.com/dotnet/aspnet:${DOTNET_VERSION} AS runtime
 WORKDIR /app
 
-# Prepare persistent SQLite data directory owned by non-root app user
+# Persistent data directory owned by the non-root app user
 RUN mkdir -p /data && chown -R $APP_UID:$APP_UID /data
 
 COPY --from=build /app/publish ./

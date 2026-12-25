@@ -2,7 +2,7 @@
 
 **Zero-config ASP.NET Core instrumentation, `ILogger` correlation, `DiagnosticSource` tracking, and optional multi-service telemetry ingestion for [RuntimeLens](https://github.com/erbasaran/RuntimeLens.NET).**
 
-Install this package in ASP.NET Core Minimal API, MVC, or Web API projects to automatically profile every HTTP request, capture correlated structured logs, monitor outbound `HttpClient` / ADO.NET calls, and track live runtime metrics — with optional central ingestion via `MapRuntimeLensIngestion`.
+Install this package in ASP.NET Core Minimal API, MVC, or Web API projects to record every HTTP request with its logs, outbound calls, database queries, and messages, and to track runtime metrics. The same package receives the telemetry of other services through `MapRuntimeLensIngestion`.
 
 ## Installation
 
@@ -12,7 +12,7 @@ dotnet add package RuntimeLens.Dashboard      # optional: embedded zero-CDN dash
 dotnet add package RuntimeLens.Storage.SQLite # optional: daily-partitioned WAL SQLite persistence
 ```
 
-**Supported Target Frameworks:** `net8.0`, `net9.0`, `net10.0`
+**Supported Target Frameworks:** `net8.0`, `net9.0`, `net10.0`, `net11.0`
 
 ## Quick Start
 
@@ -51,13 +51,13 @@ app.Run();
 
 - **HTTP Request Middleware (`RuntimeLensMiddleware`)**: Route templates, HTTP methods, status codes, durations, per-request memory/GC deltas, masked headers/query strings, and unhandled exceptions.
 - **Structured Logging (`RuntimeLensLoggerProvider`)**: Captures `ILogger` logs across all services and correlates them automatically to the active W3C `TraceId` and `SpanId`.
-- **Dependency Collectors (`DiagnosticSourceListener`)**: Automatically tracks outbound `HttpClient` requests (method, host, status, timeouts) and ADO.NET SQL commands (with automatic deduplication when `RuntimeLens.Integrations.EntityFrameworkCore` is installed).
+- **Dependencies**: outbound `HttpClient` and gRPC calls, SQL Server, PostgreSQL, MySQL, Oracle, MongoDB, Elasticsearch, RabbitMQ, MassTransit, Azure Service Bus, and more. Entity Framework Core, Redis, and Kafka have an integration package. See [Automatic instrumentation](https://github.com/erbasaran/RuntimeLens.NET/blob/main/docs/CONFIGURATION.md#automatic-instrumentation).
 - **Method Profiling (`[ProfileMethod]`)**: Built-in MVC action filter for targeted controller action profiling.
 - **Background Runtime & Alert Engine (`RuntimeLensBackgroundService`)**: Periodically collects CPU, managed heap, working set, GC Gen0/1/2, and ThreadPool queue metrics, evaluates alert rules, dispatches notifications, and runs retention sweeps.
 
 ## Optional Multi-Service Central Ingestion (`MapRuntimeLensIngestion`)
 
-Turn any ASP.NET Core app into a lightweight centralized log & trace collector for 2–20 internal .NET services without deploying Elasticsearch, Seq, or Loki:
+Turn an ASP.NET Core application into a collector for the telemetry of other services. They send it with `options.SendToCollector(endpoint, apiKey)`:
 
 ```csharp
 using RuntimeLens.AspNetCore.Ingestion;
@@ -75,6 +75,7 @@ app.MapRuntimeLensIngestion(ingest =>
 
 - Authenticates remote services via constant-time SHA-256 API key validation (`401 Unauthorized` on mismatch) and bypasses dashboard interactive login automatically.
 - Enforces payload size caps (`413 Payload Too Large`), stamps batch `ServiceName` / `Environment` / `InstanceId`, masks sensitive values, queues asynchronously, and responds with `202 Accepted`.
+- Answers `503` with `Retry-After` when the queue is full, so that senders wait instead of losing telemetry. Repeated deliveries are stored once.
 
 ## Documentation & Source
 

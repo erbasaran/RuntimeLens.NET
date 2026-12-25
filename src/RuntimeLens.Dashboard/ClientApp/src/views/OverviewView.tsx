@@ -1,569 +1,271 @@
-import React, { useMemo, useState } from 'react';
-import {
-  Activity,
-  AlertOctagon,
-  AlertTriangle,
-  Bell,
-  Clock,
-  Cpu,
-  Gauge,
-  Zap,
-} from 'lucide-react';
-import type { NavViewId, OverviewResponse } from '../types';
-import {
-  formatBytes,
-  formatCompact,
-  formatDuration,
-  formatShortTime,
-  formatUptime,
-} from '../lib/api';
+import React, { useState } from 'react';
+import { Activity, ArrowRight, Bell, CheckCircle2, Clock, Rocket, TriangleAlert } from 'lucide-react';
+import type { OverviewResponse, TopologyResponse, TraceListItem } from '../types';
+import { useChartPalette } from '../components/EChart';
+import { OperationTable } from '../components/OperationTable';
+import { SeriesPanels, useSeriesPoints } from '../components/SeriesCharts';
+import { TopologyMap } from '../components/TopologyMap';
+import { Badge, CategoryBadge, Delta, EmptyState, ErrorState, KpiCard, LoadingState, MeterBar, Panel, QueryView, Segmented, SeverityBadge } from '../components/UiPrimitives';
+import { formatBytes, formatDuration, formatNumber, formatPercent, formatRate, formatRelativeTime, formatTimestamp, formatUptime } from '../lib/format';
 import { usePrefs } from '../lib/i18n';
-import { EChart, useChartPalette } from '../components/EChart';
-import { Badge, EmptyState, ErrorState, KpiCard, LoadingState, severityTone } from '../components/UiPrimitives';
+import { getCategoryIcon, getCategoryLabel, getCategorySlot, getRuleName } from '../lib/telemetry';
+import { globalFilterParams } from '../lib/timeRange';
+import { useQuery } from '../lib/useQuery';
+import { ULTRA_WIDE, useRowHeight, useViewport } from '../lib/viewport';
+import type { ViewProps } from './viewProps';
 
-interface OverviewViewProps {
-  data: OverviewResponse | null;
-  loading?: boolean;
-  error?: string | null;
-  onRetry?: () => void;
-  onInspectTrace: (traceId: string) => void;
-  onNavigate: (view: NavViewId, filterEndpoint?: string) => void;
-}
+const CHART_GROUP = 'overview';
+const MAP_HEIGHT = 380;
+/** From this width, the table has room for all of its columns. */
+const DETAILED_TABLE_WIDTH = 2200;
 
-export const OverviewView: React.FC<OverviewViewProps> = ({
-  data,
-  loading = false,
-  error = null,
-  onRetry,
-  onInspectTrace,
-  onNavigate,
-}) => {
+export const OverviewView: React.FC<ViewProps> = ({ filters, refreshKey, navigate, inspect, selectRange }) => {
   const { t } = usePrefs();
-  const palette = useChartPalette();
-  const [opsMode, setOpsMode] = useState<'slow' | 'busiest'>('slow');
-
-  const timelineOption = useMemo(() => {
-    const items = data?.recentTimeline ?? [];
-    const slowThreshold = data?.slowThresholdMs ?? 500;
-    return {
-      tooltip: {
-        trigger: 'axis',
-        axisPointer: { type: 'shadow' },
-        backgroundColor: palette.tooltipBg,
-        borderColor: palette.tooltipBorder,
-        textStyle: { color: palette.tooltipText, fontSize: 12 },
-        formatter: (params: unknown) => {
-          const arr = Array.isArray(params) ? params : [params];
-          const first = arr[0] as { dataIndex?: number } | undefined;
-          const idx = first?.dataIndex ?? -1;
-          const item = items[idx];
-          if (!item) return '';
-          return `
-            <div style="font-family:monospace;font-size:11px;line-height:1.5">
-              <div style="font-weight:700;margin-bottom:4px">${item.operationName}</div>
-              <div>${t('ColCategory')}: <b>${item.category}</b></div>
-              <div>${t('ColDuration')}: <b>${formatDuration(item.durationMs)}</b></div>
-              <div>${t('ColMemory')}: <b>${formatBytes(item.memoryAllocatedBytes)}</b></div>
-              <div style="opacity:.7">${formatShortTime(item.startTimestampUtc)}</div>
-            </div>
-          `;
-        },
-      },
-      grid: { top: 28, right: 16, bottom: 26, left: 48 },
-      xAxis: {
-        type: 'category',
-        data: items.map((i) => formatShortTime(i.startTimestampUtc)),
-        axisLabel: { color: palette.muted, fontSize: 10 },
-        axisLine: { lineStyle: { color: palette.axisLine } },
-        axisTick: { show: false },
-      },
-      yAxis: {
-        type: 'value',
-        min: 0,
-        name: 'ms',
-        nameTextStyle: { color: palette.muted, fontSize: 10 },
-        axisLabel: { color: palette.muted, fontSize: 10 },
-        splitLine: { lineStyle: { color: palette.gridLine, type: 'dashed' } },
-      },
-      series: [
-        {
-          name: t('ColDuration'),
-          type: 'bar',
-          barMaxWidth: 18,
-          data: items.map((i) => ({
-            value: i.durationMs,
-            traceId: i.traceId,
-            itemStyle: {
-              borderRadius: [5, 5, 0, 0],
-              color: i.hasError
-                ? palette.rose
-                : i.isSlow
-                  ? palette.amber
-                  : palette.blue,
-            },
-          })),
-          markLine: {
-            silent: true,
-            symbol: 'none',
-            lineStyle: { color: palette.amber, type: 'dashed', width: 1.2 },
-            label: {
-              formatter: `${t('SlowThreshold')}: ${slowThreshold}ms`,
-              color: palette.amber,
-              backgroundColor: palette.tooltipBg,
-              borderColor: palette.amber,
-              borderWidth: 1,
-              borderRadius: 4,
-              padding: [2, 6],
-              fontSize: 10,
-              position: 'insideEndTop',
-            },
-            data: [{ yAxis: slowThreshold }],
-          },
-        },
-        {
-          name: 'Trend',
-          type: 'line',
-          smooth: 0.25,
-          smoothMonotone: 'x',
-          symbol: 'none',
-          lineStyle: { width: 2, color: palette.cyan },
-          areaStyle: {
-            color: {
-              type: 'linear',
-              x: 0,
-              y: 0,
-              x2: 0,
-              y2: 1,
-              colorStops: [
-                { offset: 0, color: 'rgba(6, 182, 212, 0.22)' },
-                { offset: 1, color: 'rgba(6, 182, 212, 0.01)' },
-              ],
-            },
-          },
-          data: items.map((i) => i.durationMs),
-        },
-      ],
-    };
-  }, [data, palette, t]);
-
-  const categoryOption = useMemo(() => {
-    const cats = data?.categoryBreakdown ?? [];
-    const total = cats.reduce((s, c) => s + c.count, 0);
-    return {
-      tooltip: {
-        trigger: 'item',
-        backgroundColor: palette.tooltipBg,
-        borderColor: palette.tooltipBorder,
-        textStyle: { color: palette.tooltipText, fontSize: 12 },
-      },
-      legend: {
-        bottom: 0,
-        icon: 'circle',
-        itemWidth: 8,
-        itemHeight: 8,
-        textStyle: { color: palette.muted, fontSize: 11 },
-      },
-      title: {
-        text: formatCompact(total),
-        subtext: t('Spans'),
-        left: 'center',
-        top: '35%',
-        itemGap: 2,
-        textStyle: { color: palette.text, fontSize: 22, fontWeight: 700 },
-        subtextStyle: { color: palette.muted, fontSize: 11 },
-      },
-      series: [
-        {
-          type: 'pie',
-          radius: ['58%', '78%'],
-          center: ['50%', '43%'],
-          padAngle: 3,
-          itemStyle: { borderRadius: 6 },
-          label: { show: false },
-          color: palette.series,
-          data: cats.map((c) => ({ name: c.category || 'General', value: c.count })),
-        },
-      ],
-    };
-  }, [data, palette, t]);
-
-  const opsOption = useMemo(() => {
-    const rows = opsMode === 'slow' ? data?.topSlowOperations ?? [] : data?.topBusiestOperations ?? [];
-    const reversed = [...rows].reverse();
-    return {
-      tooltip: {
-        trigger: 'axis',
-        axisPointer: { type: 'shadow' },
-        backgroundColor: palette.tooltipBg,
-        borderColor: palette.tooltipBorder,
-        textStyle: { color: palette.tooltipText, fontSize: 12 },
-      },
-      grid: { top: 10, right: 24, bottom: 20, left: 10, containLabel: true },
-      xAxis: {
-        type: 'value',
-        axisLabel: { color: palette.muted, fontSize: 10 },
-        splitLine: { lineStyle: { color: palette.gridLine, type: 'dashed' } },
-      },
-      yAxis: {
-        type: 'category',
-        data: reversed.map((r) =>
-          r.operationName.length > 34 ? `${r.operationName.slice(0, 34)}…` : r.operationName
-        ),
-        axisLabel: { color: palette.text, fontSize: 11, fontFamily: 'monospace' },
-        axisLine: { lineStyle: { color: palette.axisLine } },
-        axisTick: { show: false },
-      },
-      series: [
-        {
-          name: opsMode === 'slow' ? `${t('AvgLatency')} (ms)` : t('Calls'),
-          type: 'bar',
-          barMaxWidth: 16,
-          data: reversed.map((r) => ({
-            value: opsMode === 'slow' ? r.avgLatencyMs : r.count,
-            endpoint: r.operationName,
-            itemStyle: {
-              borderRadius: [0, 5, 5, 0],
-              color: opsMode === 'slow' ? (r.avgLatencyMs >= (data?.slowThresholdMs ?? 500) ? palette.amber : palette.violet) : palette.blue,
-            },
-          })),
-        },
-      ],
-    };
-  }, [data, opsMode, palette, t]);
-
-  const cpuGaugeOption = useMemo(() => {
-    const cpu = Number((data?.runtime?.cpuUsagePercent ?? 0).toFixed(1));
-    const color = cpu > 80 ? palette.rose : cpu > 55 ? palette.amber : palette.emerald;
-    return {
-      series: [
-        {
-          type: 'gauge',
-          startAngle: 210,
-          endAngle: -30,
-          min: 0,
-          max: 100,
-          center: ['50%', '56%'],
-          radius: '94%',
-          progress: { show: true, width: 10, roundCap: true, itemStyle: { color } },
-          pointer: { show: false },
-          axisLine: { roundCap: true, lineStyle: { width: 10, color: [[1, palette.gridLine]] } },
-          axisTick: { show: false },
-          splitLine: { show: false },
-          axisLabel: { show: false },
-          title: { offsetCenter: [0, '32%'], color: palette.muted, fontSize: 11 },
-          detail: {
-            valueAnimation: true,
-            offsetCenter: [0, '-4%'],
-            fontSize: 22,
-            fontWeight: 700,
-            color: palette.text,
-            formatter: '{value}%',
-          },
-          data: [{ value: cpu, name: t('CpuUsage') }],
-        },
-      ],
-    };
-  }, [data, palette, t]);
-
-  const rt = data?.runtime;
-  const pipe = data?.pipelineStats;
-
-  if (error && !data) {
-    return (
-      <div className="rl-panel">
-        <ErrorState error={error} onRetry={onRetry} />
-      </div>
-    );
-  }
-
-  if (loading && !data) {
-    return (
-      <div className="rl-panel">
-        <LoadingState />
-      </div>
-    );
-  }
+  const params = globalFilterParams(filters);
+  const { width } = useViewport();
+  const mapHeight = useRowHeight(MAP_HEIGHT);
+  const overview = useQuery<OverviewResponse>('/api/overview', { ...params, points: useSeriesPoints() }, refreshKey);
+  const topology = useQuery<TopologyResponse>('/api/topology', params, refreshKey);
+  const [ranking, setRanking] = useState<'slow' | 'busy'>('slow');
 
   return (
-    <div className="space-y-4">
-      {/* 6 Enterprise KPI Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-3.5">
-        <KpiCard
-          label={t('TotalTraces')}
-          value={formatCompact(data?.totalTraces ?? 0)}
-          sub={`${(data?.rps ?? 0).toFixed(2)} req/s`}
-          icon={<Activity className="h-4 w-4" />}
-          accent="blue"
-          onClick={() => onNavigate('traces')}
-        />
-        <KpiCard
-          label={t('AvgLatency')}
-          value={formatDuration(data?.avgLatencyMs ?? 0)}
-          sub={`P95 ${formatDuration(data?.p95LatencyMs ?? 0)} · P99 ${formatDuration(data?.p99LatencyMs ?? 0)}`}
-          icon={<Clock className="h-4 w-4" />}
-          accent="cyan"
-          onClick={() => onNavigate('apm')}
-        />
-        <KpiCard
-          label={t('ErrorRate')}
-          value={`${(data?.errorRatePercent ?? 0).toFixed(2)}%`}
-          sub={`${data?.errorCount ?? 0} ${t('Errors')} · ${data?.slowCount ?? 0} ${t('Slow')}`}
-          icon={<AlertOctagon className="h-4 w-4" />}
-          accent={(data?.errorRatePercent ?? 0) > 5 ? 'rose' : 'emerald'}
-          onClick={() => onNavigate('exceptions')}
-        />
-        <KpiCard
-          label={t('ActiveAlerts')}
-          value={String(data?.activeAlerts ?? 0)}
-          sub={data?.activeAlerts ? t('AttentionNeeded') : t('HealthyThresholds')}
-          icon={<Bell className="h-4 w-4" />}
-          accent={(data?.activeAlerts ?? 0) > 0 ? 'amber' : 'emerald'}
-          onClick={() => onNavigate('alerts')}
-        />
-        <KpiCard
-          label={t('GcHeap')}
-          value={formatBytes(rt?.gcHeapBytes ?? 0)}
-          sub={`${t('WorkingSet')}: ${formatBytes(rt?.workingSetBytes ?? 0)}`}
-          icon={<Cpu className="h-4 w-4" />}
-          accent="violet"
-          onClick={() => onNavigate('metrics')}
-        />
-        <KpiCard
-          label={t('PipelineHealth')}
-          value={formatCompact(pipe?.processedCount ?? 0)}
-          sub={`${t('Dropped')}: ${pipe?.droppedCount ?? 0} · Q: ${pipe?.currentQueueDepth ?? 0}`}
-          icon={<Zap className="h-4 w-4" />}
-          accent={(pipe?.droppedCount ?? 0) > 0 ? 'amber' : 'emerald'}
-          onClick={() => onNavigate('settings')}
-        />
-      </div>
-
-      {/* Main Chart Row: Latency & Throughput Timeline + Category Donut */}
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
-        <div className="rl-panel xl:col-span-8 flex flex-col">
-          <div className="rl-panel-header-tall">
-            <div className="min-w-0">
-              <h2 className="truncate text-xs font-semibold text-ink-primary">{t('LatencyTimeline')}</h2>
-              <p className="truncate text-[11px] text-ink-muted">{t('TimelineSub')}</p>
-            </div>
-            <div className="flex shrink-0 items-center gap-3 text-[11px]">
-              <span className="inline-flex items-center gap-1.5 text-ink-secondary whitespace-nowrap">
-                <span className="h-2 w-2 rounded-full bg-blue-500" /> OK
-              </span>
-              <span className="inline-flex items-center gap-1.5 text-ink-secondary whitespace-nowrap capitalize">
-                <span className="h-2 w-2 rounded-full bg-amber-500" /> {t('Slow')}
-              </span>
-              <span className="inline-flex items-center gap-1.5 text-ink-secondary whitespace-nowrap">
-                <span className="h-2 w-2 rounded-full bg-rose-500" /> {t('StatusErr')}
-              </span>
-            </div>
-          </div>
-          <div className="p-3 flex-1">
-            {(data?.recentTimeline?.length ?? 0) > 0 ? (
-              <EChart
-                option={timelineOption}
-                height={270}
-                onClick={(params) => {
-                  const d = params.data as { traceId?: string } | undefined;
-                  if (d?.traceId) onInspectTrace(d.traceId);
-                }}
+    <QueryView query={overview}>
+      {(data) => {
+        const { previous, series } = data;
+        const counts = series.points.map((p) => p.count);
+        const operations = ranking === 'slow' ? data.topSlowOperations : data.topBusiestOperations;
+        const signals = (
+          <>
+            <RecentErrors items={data.recentErrors} limit={width >= ULTRA_WIDE ? 12 : undefined} onSelect={inspect} onShowAll={() => navigate('traces', { onlyErrors: 'true' })} />
+            <RecentAlerts data={data} onShowAll={() => navigate('alerts')} />
+            <RuntimePanel data={data} onOpen={() => navigate('metrics')} />
+          </>
+        );
+        const content = (
+          <div className="min-w-0 space-y-4 lg:space-y-5">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:gap-4 xl:grid-cols-4">
+              <KpiCard
+                icon={<Activity className="h-4 w-4" />}
+                label={t('TotalTraces')}
+                value={formatNumber(data.totalTraces)}
+                delta={<Delta current={data.totalTraces} previous={previous?.totalTraces} />}
+                sub={formatRate(data.rps)}
+                trend={counts}
+                onClick={() => navigate('traces')}
               />
-            ) : (
-              <EmptyState icon={<Activity className="h-5 w-5" />} title={t('NoTimelineData')} />
-            )}
-          </div>
-        </div>
-
-        <div className="rl-panel xl:col-span-4 flex flex-col">
-          <div className="rl-panel-header-tall">
-            <div className="min-w-0">
-              <h2 className="truncate text-xs font-semibold text-ink-primary">{t('CategoryDistribution')}</h2>
-              <p className="truncate text-[11px] text-ink-muted">
-                {data?.categoryBreakdown?.length ?? 0} {t('ColCategory').toLowerCase()}
-              </p>
-            </div>
-            <Badge tone="info">{data?.categoryBreakdown?.length ?? 0}</Badge>
-          </div>
-          <div className="p-3 flex-1 flex items-center justify-center">
-            {(data?.categoryBreakdown?.length ?? 0) > 0 ? (
-              <EChart option={categoryOption} height={270} />
-            ) : (
-              <EmptyState icon={<Gauge className="h-5 w-5" />} title={t('NoData')} />
-            )}
-          </div>
-        </div>
-      </div>
-
-      {/* Second Row: Top Endpoints Ranking + Runtime Health Gauge */}
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
-        <div className="rl-panel xl:col-span-7 flex flex-col">
-          <div className="rl-panel-header-tall flex-wrap sm:flex-nowrap">
-            <div className="min-w-0">
-              <h2 className="truncate text-xs font-semibold text-ink-primary">
-                {opsMode === 'slow' ? t('TopSlowOps') : t('TopBusiestOps')}
-              </h2>
-              <p className="truncate text-[11px] text-ink-muted">{t('TopSlowSub')}</p>
-            </div>
-            <div className="flex shrink-0 rounded-lg border border-borderc-subtle bg-surface-2 p-0.5 text-[11px]">
-              <button
-                type="button"
-                onClick={() => setOpsMode('slow')}
-                className={`rounded-md px-2.5 py-1 font-medium whitespace-nowrap transition-colors ${opsMode === 'slow' ? 'bg-brand text-white shadow-sm' : 'text-ink-secondary hover:text-ink-primary'
-                  }`}
-              >
-                {t('TopSlowOps')}
-              </button>
-              <button
-                type="button"
-                onClick={() => setOpsMode('busiest')}
-                className={`rounded-md px-2.5 py-1 font-medium whitespace-nowrap transition-colors ${opsMode === 'busiest' ? 'bg-brand text-white shadow-sm' : 'text-ink-secondary hover:text-ink-primary'
-                  }`}
-              >
-                {t('TopBusiestOps')}
-              </button>
-            </div>
-          </div>
-          <div className="p-3 flex-1 flex items-center">
-            {(opsMode === 'slow' ? data?.topSlowOperations : data?.topBusiestOperations)?.length ? (
-              <EChart
-                option={opsOption}
-                height={235}
-                onClick={(params) => {
-                  const d = params.data as { endpoint?: string } | undefined;
-                  if (d?.endpoint) onNavigate('traces', d.endpoint);
-                }}
+              <KpiCard
+                icon={<Clock className="h-4 w-4" />}
+                label={t('P95Latency')}
+                value={formatDuration(data.p95LatencyMs)}
+                delta={<Delta current={data.p95LatencyMs} previous={previous?.p95LatencyMs} lowerIsBetter />}
+                sub={`${t('AvgShort')} ${formatDuration(data.avgLatencyMs)} · P99 ${formatDuration(data.p99LatencyMs)}`}
+                trend={series.points.map((p) => p.p95Ms)}
+                tone={data.totalTraces > 0 && data.p95LatencyMs >= data.slowThresholdMs ? 'warn' : 'default'}
+                onClick={() => navigate('apm')}
               />
-            ) : (
-              <div className="w-full">
-                <EmptyState icon={<Clock className="h-5 w-5" />} title={t('NoSlowOpsData')} />
-              </div>
-            )}
-          </div>
-        </div>
-
-        <div className="rl-panel xl:col-span-5 flex flex-col">
-          <div className="rl-panel-header-tall">
-            <div className="min-w-0">
-              <h2 className="truncate text-xs font-semibold text-ink-primary">{t('RuntimeHealth')}</h2>
-              <p className="truncate font-mono text-[11px] text-ink-muted">{rt?.storageMode || 'InMemory'}</p>
+              <KpiCard
+                icon={<TriangleAlert className="h-4 w-4" />}
+                label={t('ErrorRate')}
+                value={formatPercent(data.errorRatePercent, 2)}
+                delta={<Delta current={data.errorRatePercent} previous={previous?.errorRatePercent} lowerIsBetter />}
+                sub={t('ErrorSummary', { errors: formatNumber(data.errorCount), exceptions: formatNumber(data.exceptionCount) })}
+                trend={series.points.map((p) => p.errorCount)}
+                tone={data.errorRatePercent >= 5 ? 'error' : data.errorCount > 0 ? 'warn' : 'default'}
+                onClick={() => navigate('traces', { onlyErrors: 'true' })}
+              />
+              <KpiCard
+                icon={<Bell className="h-4 w-4" />}
+                label={t('ActiveAlerts')}
+                value={formatNumber(data.activeAlerts)}
+                sub={t(data.activeAlerts > 0 ? 'AttentionNeeded' : 'HealthyThresholds')}
+                tone={data.activeAlerts > 0 ? 'error' : 'default'}
+                onClick={() => navigate('alerts')}
+              />
             </div>
-            <span className="shrink-0 rounded-md border border-borderc-subtle bg-surface-2 px-2 py-0.5 font-mono text-[11px] text-ink-secondary">
-              {rt?.frameworkDescription || '.NET'}
+
+            {data.totalTraces === 0 && (
+              <section className="rl-panel">
+                <EmptyState icon={<Rocket className="h-5 w-5" />} title={t('NoRequestsTitle')} subtitle={t('NoRequestsHint')} />
+              </section>
+            )}
+
+            <SeriesPanels series={series} group={CHART_GROUP} title={t('RequestsOverTime')} isStale={overview.isStale} thresholdMs={data.slowThresholdMs} summary={data} onSelectRange={selectRange} />
+
+            <div className="grid grid-cols-1 gap-4 lg:gap-5 xl:grid-cols-3">
+              <Panel
+                className="xl:col-span-2"
+                title={t('NavTopology')}
+                isStale={topology.isStale}
+                actions={
+                  <button type="button" onClick={() => navigate('topology')} className="inline-flex items-center gap-1 text-xs font-medium text-brand hover:underline">
+                    {t('OpenTopology')}
+                    <ArrowRight className="h-3.5 w-3.5 rtl:rotate-180" />
+                  </button>
+                }
+              >
+                {topology.data === null ? (
+                  <div className="flex items-center justify-center" style={{ height: mapHeight }}>
+                    {topology.error ? <ErrorState error={topology.error} onRetry={topology.reload} compact /> : <LoadingState compact />}
+                  </div>
+                ) : (
+                  <TopologyMap compact topology={topology.data} height={mapHeight} onSelect={(node) => navigate('topology', { node, mode: 'map' })} />
+                )}
+              </Panel>
+              <CategoryPanel data={data} isStale={overview.isStale} onSelect={(category) => navigate('traces', { category })} />
+            </div>
+
+            <Panel
+              title={t('TopOperations')}
+              isStale={overview.isStale}
+              actions={
+                <Segmented
+                  label={t('SortBy')}
+                  value={ranking}
+                  onChange={setRanking}
+                  items={[
+                    { id: 'slow', label: t('TopSlowOps') },
+                    { id: 'busy', label: t('TopBusiestOps') },
+                  ]}
+                />
+              }
+            >
+              {operations.length > 0 ? (
+                <OperationTable key={ranking} detailed={width >= DETAILED_TABLE_WIDTH} operations={operations} initialSort={ranking === 'slow' ? 'p95LatencyMs' : 'count'} onSelect={(op) => navigate('traces', { endpoint: op.operationName })} />
+              ) : (
+                <div className="py-10 text-center text-xs text-ink-muted">{t('NoData')}</div>
+              )}
+            </Panel>
+
+            {width < ULTRA_WIDE && <div className="grid grid-cols-1 gap-4 lg:gap-5 xl:grid-cols-3">{signals}</div>}
+          </div>
+        );
+        if (width < ULTRA_WIDE) return content;
+        // What needs attention stays in sight next to the charts instead of below them.
+        return (
+          <div className="grid grid-cols-[minmax(0,1fr)_28rem] items-start gap-5">
+            {content}
+            <div className="space-y-5">{signals}</div>
+          </div>
+        );
+      }}
+    </QueryView>
+  );
+};
+
+const CategoryPanel: React.FC<{ data: OverviewResponse; isStale: boolean; onSelect: (category: string) => void }> = ({ data, isStale, onSelect }) => {
+  const { t } = usePrefs();
+  const palette = useChartPalette();
+  const peak = Math.max(1, ...data.categoryBreakdown.map((c) => c.count));
+  return (
+    <Panel title={t('CategoryDistribution')} subtitle={t('CategoryDistributionHint')} isStale={isStale} bodyClassName="flex flex-1 flex-col p-2.5">
+      {data.categoryBreakdown.length === 0 && <div className="py-10 text-center text-xs text-ink-muted">{t('NoData')}</div>}
+      {data.categoryBreakdown.map((item) => {
+        const Icon = getCategoryIcon(item.category);
+        const color = palette.series[getCategorySlot(item.category)];
+        return (
+          <button key={item.category} type="button" onClick={() => onSelect(item.category)} className="flex max-h-20 w-full flex-1 flex-col justify-center rounded-lg px-2 py-2 text-start hover:bg-surface-2">
+            <span className="flex w-full items-center gap-2 text-xs">
+              <Icon className="h-3.5 w-3.5 shrink-0" style={{ color }} aria-hidden />
+              <span className="min-w-0 flex-1 truncate font-medium text-ink-primary">{getCategoryLabel(item.category, t)}</span>
+              {item.errorCount > 0 && <Badge tone="warn">{t('ErrorCount', { count: formatNumber(item.errorCount) })}</Badge>}
+              <span className="text-ink-muted tabular-nums">{formatDuration(item.avgLatencyMs)}</span>
+              <span className="min-w-12 text-end font-semibold text-ink-primary tabular-nums">{formatNumber(item.count)}</span>
             </span>
-          </div>
-          <div className="p-4 grid grid-cols-1 sm:grid-cols-2 gap-4 items-center flex-1">
-            <div>
-              <EChart option={cpuGaugeOption} height={195} />
-            </div>
-            <div className="space-y-2 text-xs">
-              <div className="flex items-center justify-between rounded-lg border border-borderc-subtle bg-surface-2/80 px-3 py-2">
-                <span className="text-ink-muted">{t('Threads')}</span>
-                <strong className="font-mono tabular-nums">{rt?.threadCount ?? 0}</strong>
-              </div>
-              <div className="flex items-center justify-between rounded-lg border border-borderc-subtle bg-surface-2/80 px-3 py-2">
-                <span className="text-ink-muted">{t('ThreadQueue')}</span>
-                <strong className="font-mono tabular-nums">{rt?.pendingWorkItems ?? 0}</strong>
-              </div>
-              <div className="flex items-center justify-between rounded-lg border border-borderc-subtle bg-surface-2/80 px-3 py-2">
-                <span className="text-ink-muted">GC (0 / 1 / 2)</span>
-                <strong className="font-mono tabular-nums">
-                  {rt?.gen0Collections ?? 0} / {rt?.gen1Collections ?? 0} / {rt?.gen2Collections ?? 0}
-                </strong>
-              </div>
-              <div className="flex items-center justify-between rounded-lg border border-borderc-subtle bg-surface-2/80 px-3 py-2">
-                <span className="text-ink-muted">{t('Uptime')}</span>
-                <strong className="font-mono tabular-nums">{formatUptime(rt?.uptimeSeconds ?? 0)}</strong>
-              </div>
-              <div className="flex items-center justify-between rounded-lg border border-borderc-subtle bg-surface-2/80 px-3 py-2">
-                <span className="text-ink-muted">{t('Sampling')}</span>
-                <strong className="font-mono tabular-nums">{((rt?.samplingRate ?? 1) * 100).toFixed(0)}%</strong>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
+            <MeterBar percent={(item.count / peak) * 100} color={color} className="mt-1.5" />
+          </button>
+        );
+      })}
+    </Panel>
+  );
+};
 
-      {/* Bottom Row: Recent Errors & Recent Alerts */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <div className="rl-panel flex flex-col overflow-hidden">
-          <div className="rl-panel-header">
-            <h2 className="text-xs font-semibold text-ink-primary flex items-center gap-1.5">
-              <AlertTriangle className="h-3.5 w-3.5 text-rose-600 dark:text-rose-400" />
-              {t('RecentErrors')}
-            </h2>
-            <button type="button" className="text-[11px] font-medium text-brand hover:underline whitespace-nowrap" onClick={() => onNavigate('exceptions')}>
-              {t('ViewAll')}
-            </button>
-          </div>
-          {(data?.recentErrors?.length ?? 0) > 0 ? (
-            <div className="divide-y divide-borderc-subtle">
-              {data!.recentErrors.slice(0, 5).map((err, i) => (
-                <button
-                  key={`${err.traceId}-${i}`}
-                  type="button"
-                  onClick={() => onInspectTrace(err.traceId)}
-                  className="flex w-full items-center justify-between gap-3 px-4 py-3 text-start hover:bg-surface-2/70 transition-colors"
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2">
-                      <Badge tone="error">{err.exceptionType}</Badge>
-                      <span className="truncate font-mono text-xs text-ink-primary">{err.operationName}</span>
-                    </div>
-                    <div className="mt-1 truncate text-[11px] text-ink-secondary">{err.message}</div>
-                  </div>
-                  <span className="shrink-0 font-mono text-[11px] tabular-nums text-ink-muted">
-                    {formatShortTime(err.timestampUtc)}
-                  </span>
-                </button>
-              ))}
-            </div>
-          ) : (
-            <div className="flex flex-1 items-center justify-center p-8 text-center text-xs text-ink-muted">
-              {t('HealthyThresholds')}
-            </div>
-          )}
-        </div>
+const ShowAll: React.FC<{ onClick: () => void }> = ({ onClick }) => {
+  const { t } = usePrefs();
+  return (
+    <button type="button" onClick={onClick} className="text-xs font-medium text-brand hover:underline">
+      {t('ViewAll')}
+    </button>
+  );
+};
 
-        <div className="rl-panel flex flex-col overflow-hidden">
-          <div className="rl-panel-header">
-            <h2 className="text-xs font-semibold text-ink-primary flex items-center gap-1.5">
-              <Bell className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
-              {t('ActiveAlerts')}
-            </h2>
-            <button type="button" className="text-[11px] font-medium text-brand hover:underline whitespace-nowrap" onClick={() => onNavigate('alerts')}>
-              {t('AlertsTitle')}
-            </button>
+const Quiet: React.FC<{ text: string }> = ({ text }) => (
+  <div className="flex flex-col items-center gap-2 px-4 py-10 text-center text-xs text-ink-muted">
+    <CheckCircle2 className="h-5 w-5 text-ok-ink" aria-hidden />
+    {text}
+  </div>
+);
+
+const RecentErrors: React.FC<{ items: TraceListItem[]; limit?: number; onSelect: (spanId: string) => void; onShowAll: () => void }> = ({ items, limit = 6, onSelect, onShowAll }) => {
+  const { t } = usePrefs();
+  return (
+    <Panel title={t('RecentErrors')} actions={items.length > 0 ? <ShowAll onClick={onShowAll} /> : undefined} bodyClassName="p-1.5">
+      {items.length === 0 && <Quiet text={t('NoErrors')} />}
+      {items.slice(0, limit).map((item) => (
+        <button key={item.spanId} type="button" onClick={() => onSelect(item.spanId)} className="block w-full rounded-lg px-2.5 py-2 text-start hover:bg-surface-2">
+          <span className="flex items-center gap-2">
+            <span className="min-w-0 flex-1 truncate font-mono text-xs font-medium text-ink-primary" title={item.operationName}>
+              {item.operationName}
+            </span>
+            {item.httpStatusCode ? <Badge tone="error">{item.httpStatusCode}</Badge> : <CategoryBadge category={item.category} />}
+          </span>
+          <span className="mt-0.5 flex items-center justify-between gap-2 text-2xs text-ink-muted">
+            <span className="min-w-0 truncate" title={item.errorMessage}>
+              {item.errorMessage || item.exceptionType || item.serviceName}
+            </span>
+            <span className="shrink-0 tabular-nums" title={formatTimestamp(item.startTimestampUtc)}>
+              {formatRelativeTime(item.startTimestampUtc)}
+            </span>
+          </span>
+        </button>
+      ))}
+    </Panel>
+  );
+};
+
+const RecentAlerts: React.FC<{ data: OverviewResponse; onShowAll: () => void }> = ({ data, onShowAll }) => {
+  const { t } = usePrefs();
+  return (
+    <Panel title={t('ActiveAlerts')} actions={data.recentAlerts.length > 0 ? <ShowAll onClick={onShowAll} /> : undefined} bodyClassName="p-1.5">
+      {data.recentAlerts.length === 0 && <Quiet text={t('HealthyThresholds')} />}
+      {data.recentAlerts.map((alert) => (
+        <button key={alert.id} type="button" onClick={onShowAll} className="block w-full rounded-lg px-2.5 py-2 text-start hover:bg-surface-2">
+          <span className="flex items-center gap-2">
+            <span className="min-w-0 flex-1 truncate text-xs font-medium text-ink-primary">{getRuleName(alert, t)}</span>
+            <SeverityBadge severity={alert.severity} />
+          </span>
+          <span className="mt-0.5 flex items-center justify-between gap-2 text-2xs text-ink-muted">
+            <span className="min-w-0 truncate" title={alert.message}>
+              {alert.message}
+            </span>
+            <span className="shrink-0">{formatRelativeTime(alert.timestampUtc)}</span>
+          </span>
+        </button>
+      ))}
+    </Panel>
+  );
+};
+
+const RuntimePanel: React.FC<{ data: OverviewResponse; onOpen: () => void }> = ({ data: { runtime, pipelineStats }, onOpen }) => {
+  const { t } = usePrefs();
+  const rows: Array<[string, string, boolean?]> = [
+    [t('CpuUsage'), formatPercent(runtime.cpuUsagePercent), runtime.cpuUsagePercent >= 85],
+    [t('WorkingSet'), formatBytes(runtime.workingSetBytes)],
+    [t('GcHeap'), formatBytes(runtime.gcHeapBytes)],
+    [t('GcPause'), formatPercent(runtime.gcPauseTimePercentage), runtime.gcPauseTimePercentage >= 10],
+    [t('ThreadQueue'), formatNumber(runtime.pendingWorkItems), runtime.pendingWorkItems > 100],
+    [t('Uptime'), formatUptime(runtime.uptimeSeconds)],
+    [t('Dropped'), formatNumber(pipelineStats.droppedCount), pipelineStats.droppedCount > 0],
+  ];
+  return (
+    <Panel title={t('RuntimeHealth')} subtitle={runtime.serviceName} actions={<ShowAll onClick={onOpen} />} bodyClassName="px-4 py-2">
+      <dl>
+        {rows.map(([label, value, isUnusual]) => (
+          <div key={label} className="flex items-center justify-between gap-3 border-b border-borderc-subtle py-2 text-xs last:border-b-0">
+            <dt className="text-ink-secondary">{label}</dt>
+            <dd className={`font-semibold tabular-nums ${isUnusual ? 'text-warn-ink' : 'text-ink-primary'}`}>{value}</dd>
           </div>
-          {(data?.recentAlerts?.length ?? 0) > 0 ? (
-            <div className="divide-y divide-borderc-subtle">
-              {data!.recentAlerts.slice(0, 5).map((al) => (
-                <div key={al.id} className="flex items-center justify-between gap-3 px-4 py-3">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2">
-                      <Badge tone={severityTone(al.severity)}>{al.severity}</Badge>
-                      <span className="truncate text-xs font-semibold text-ink-primary">{al.ruleName}</span>
-                    </div>
-                    <div className="mt-1 truncate text-[11px] text-ink-secondary" title={al.message}>{al.message}</div>
-                  </div>
-                  {al.traceId && (
-                    <button
-                      type="button"
-                      className="rl-btn h-7 px-2.5 text-[11px] shrink-0"
-                      onClick={() => onInspectTrace(al.traceId!)}
-                    >
-                      {t('ViewTrace')}
-                    </button>
-                  )}
-                </div>
-              ))}
-            </div>
-          ) : (
-            <div className="flex flex-1 items-center justify-center p-8 text-center text-xs text-ink-muted">
-              {t('NoAlerts')}
-            </div>
-          )}
-        </div>
-      </div>
-    </div>
+        ))}
+      </dl>
+    </Panel>
   );
 };

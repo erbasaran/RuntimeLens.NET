@@ -2,6 +2,7 @@ using AwesomeAssertions;
 using RuntimeLens.Abstractions.Models;
 using RuntimeLens.Analysis;
 using RuntimeLens.Analysis.Rules;
+using RuntimeLens.Analytics;
 using Xunit;
 
 namespace RuntimeLens.UnitTests;
@@ -28,6 +29,46 @@ public class AnalysisEngineTests
         alert.Should().NotBeNull();
         alert!.Severity.Should().Be(AlertSeverity.Warning);
         alert.Message.Should().Contain("exceeding threshold");
+    }
+
+    [Theory]
+    [InlineData(1, null)]
+    [InlineData(2, null)]
+    [InlineData(3, AlertSeverity.Warning)]
+    [InlineData(9, AlertSeverity.Critical)]
+    public void HighGcRule_ShouldIgnoreOccasionalFullCollections(int gen2Collections, AlertSeverity? expected)
+    {
+        var request = new TraceSnapshot { TraceId = "trace-gc", OperationName = "GET /report", Kind = TelemetrySpanKind.Server, Gen2Collections = gen2Collections };
+
+        new HighGcDiagnosticsRule().Evaluate(request, out DiagnosticAlert? alert).Should().Be(expected.HasValue);
+
+        alert?.Severity.Should().Be(expected);
+    }
+
+    [Fact]
+    public void SqlSpans_ShouldBeNamedAfterTheirStatement()
+    {
+        var query = new TraceSnapshot
+        {
+            TraceId = "trace-sql",
+            OperationName = "SQL ShopDb",
+            Category = TelemetryCategories.Sql,
+            SqlDetails = new SqlDiagnosticInfo { CommandText = "SELECT o.Id FROM dbo.Orders o WHERE o.Id = @id", Database = "ShopDb" }
+        };
+        var transaction = new TraceSnapshot
+        {
+            TraceId = "trace-sql",
+            OperationName = "SQL Transaction",
+            Category = TelemetryCategories.Sql,
+            SqlDetails = new SqlDiagnosticInfo { IsTransaction = true, Database = "ShopDb" }
+        };
+
+        TelemetryNormalizer.Normalize(query);
+        TelemetryNormalizer.Normalize(transaction);
+
+        query.OperationName.Should().Be("SELECT Orders");
+        query.Kind.Should().Be(TelemetrySpanKind.Client);
+        transaction.OperationName.Should().Be("SQL Transaction");
     }
 
     [Fact]

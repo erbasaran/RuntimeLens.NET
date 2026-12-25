@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFrameworks>net8.0;net9.0;net10.0</TargetFrameworks>
+    <TargetFrameworks>net8.0;net9.0;net10.0;net11.0</TargetFrameworks>
     <RootNamespace>RuntimeLens.AspNetCore</RootNamespace>
     <AssemblyName>RuntimeLens.AspNetCore</AssemblyName>
     <Description>ASP.NET Core integration for RuntimeLens providing automatic HTTP profiling, TraceId-correlated ILogger capture, outbound HttpClient &amp; SQL DiagnosticSource tracking, [ProfileMethod] filter, runtime metrics, and optional /runtimelens/ingest multi-service central collector endpoint.</Description>
@@ -14,6 +14,10 @@
 
   <ItemGroup>
     <ProjectReference Include="..\RuntimeLens\RuntimeLens.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="RuntimeLens.IntegrationTests" />
   </ItemGroup>
 
 </Project>

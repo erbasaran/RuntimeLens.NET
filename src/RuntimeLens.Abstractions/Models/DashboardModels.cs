@@ -89,6 +89,12 @@ public sealed class DashboardDefinition
     public DateTime? PublicExpiresAtUtc { get; set; }
     public string PublicMaxTimeRange { get; set; } = "24h";
     public bool PublicAllowTimeRangeSelection { get; set; } = true;
+
+    /// <summary>
+    /// Services that the shared link shows, or <c>null</c> for all. Set to what the account that shared the dashboard may see.
+    /// </summary>
+    public List<string>? PublicServices { get; set; }
+
     public List<DashboardWidgetDefinition> Widgets { get; set; } = new();
 }
 

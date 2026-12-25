@@ -1,6 +1,10 @@
 using System.Collections.Concurrent;
+using System.Data;
+using System.Data.Common;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
+using System.Net.Http;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using Microsoft.Extensions.Options;
 using RuntimeLens.Abstractions;
@@ -12,393 +16,387 @@ using RuntimeLens.Utils;
 namespace RuntimeLens.Collectors;
 
 /// <summary>
-/// Subscribes to DiagnosticListener sources to capture outgoing HTTP, SQL, EF Core, and Redis telemetry
-/// with accurate Start/Stop duration correlation, sensitive data masking, and duplicate suppression.
+/// Automatic instrumentation for outbound HTTP calls, SQL Server and EF Core commands, and every client library that publishes
+/// activities (PostgreSQL, MySQL, Oracle, MongoDB, Elasticsearch, RabbitMQ, Kafka, MassTransit, ...).
+/// Requires no additional packages and never throws into the host application.
 /// </summary>
-public sealed class DiagnosticSourceListener : IObserver<DiagnosticListener>, IObserver<KeyValuePair<string, object?>>, IDisposable
+public sealed class DiagnosticSourceListener : IObserver<DiagnosticListener>, IDisposable
 {
+    private const string HttpListenerName = "HttpHandlerDiagnosticListener";
+    private const string SqlClientListenerName = "SqlClientDiagnosticListener";
+    private const string EfCoreListenerName = "Microsoft.EntityFrameworkCore";
+
+    private const string HttpRequestOut = "System.Net.Http.HttpRequestOut";
+    private const string HttpRequestOutStop = "System.Net.Http.HttpRequestOut.Stop";
+    private const string HttpException = "System.Net.Http.Exception";
+
+    private const string EfCommandPrefix = "Microsoft.EntityFrameworkCore.Database.Command.";
+    private const string EfExecuting = EfCommandPrefix + "CommandExecuting";
+    private const string EfExecuted = EfCommandPrefix + "CommandExecuted";
+    private const string EfError = EfCommandPrefix + "CommandError";
+    private const string EfCanceled = EfCommandPrefix + "CommandCanceled";
+
     private readonly IRuntimeLens _engine;
+    private readonly RuntimeLensEngine? _core;
     private readonly RuntimeLensOptions _options;
     private readonly List<IDisposable> _subscriptions = new();
-    private readonly object _subLock = new();
-    private readonly ConcurrentDictionary<int, InFlightState> _inFlight = new();
+    private readonly object _subscriptionLock = new();
+    private readonly ConditionalWeakTable<object, CommandStart> _sqlCommands = new();
+    private static readonly ConditionalWeakTable<DbCommand, object> InterceptedCommands = new();
+    private static readonly object InterceptedMarker = new();
+    private bool _subscribed;
     private bool _disposed;
 
-    private readonly struct InFlightState
+    private sealed class CommandStart
     {
-        public long StartTimestamp { get; }
-        public DateTime StartUtc { get; }
-
-        public InFlightState(long startTimestamp, DateTime startUtc)
-        {
-            StartTimestamp = startTimestamp;
-            StartUtc = startUtc;
-        }
+        public long Timestamp { get; set; }
+        public DateTime StartUtc { get; set; }
     }
 
     public DiagnosticSourceListener(IRuntimeLens engine, IOptions<RuntimeLensOptions>? options = null)
     {
         _engine = engine ?? throw new ArgumentNullException(nameof(engine));
-        _options = options?.Value ?? new RuntimeLensOptions();
+        _core = engine as RuntimeLensEngine;
+        _options = options?.Value ?? _core?.Options ?? new RuntimeLensOptions();
     }
 
+    /// <summary>
+    /// Starts listening. Calling the method more than once has no effect.
+    /// </summary>
     public void Subscribe()
     {
-        lock (_subLock)
+        lock (_subscriptionLock)
         {
-            if (_disposed) return;
-            _subscriptions.Add(DiagnosticListener.AllListeners.Subscribe(this));
+            if (_disposed || _subscribed || _core is null) return;
+            _subscribed = true;
+
+            if (_options.Instrumentation.EnableActivitySources)
+            {
+                _subscriptions.Add(new ActivityTelemetryListener(_core, _options));
+            }
         }
+
+        // Existing listeners are replayed synchronously, therefore subscribe outside the lock.
+        var subscription = DiagnosticListener.AllListeners.Subscribe(this);
+        AddSubscription(subscription);
     }
 
     public void OnNext(DiagnosticListener value)
     {
         if (value is null) return;
 
-        bool shouldSubscribe =
-            (_options.EnableHttpTracking && value.Name == "HttpHandlerDiagnosticListener") ||
-            (_options.EnableSqlTracking && value.Name is "SqlClientDiagnosticListener" or "Microsoft.Data.SqlClient" or "Microsoft.EntityFrameworkCore") ||
-            (_options.EnableRedisTracking && value.Name == "StackExchange.Redis");
-
-        if (shouldSubscribe)
+        switch (value.Name)
         {
-            lock (_subLock)
-            {
-                if (_disposed) return;
-                _subscriptions.Add(value.Subscribe(this));
-            }
+            case HttpListenerName when _options.EnableHttpTracking:
+                AddSubscription(value.Subscribe(new EventObserver(OnHttpEvent), IsHttpEventEnabled));
+                break;
+            case SqlClientListenerName when _options.EnableSqlTracking:
+                AddSubscription(value.Subscribe(new EventObserver(OnSqlClientEvent), static name => IsSqlClientEvent(name)));
+                break;
+            case EfCoreListenerName when _options.EnableSqlTracking:
+                AddSubscription(value.Subscribe(new EventObserver(OnEfCoreEvent), static name => name is EfExecuting or EfExecuted or EfError or EfCanceled));
+                break;
         }
     }
 
-    public void OnNext(KeyValuePair<string, object?> pair)
+    private void AddSubscription(IDisposable subscription)
     {
-        if (_disposed || !_options.EnableTracing) return;
-
-        try
+        lock (_subscriptionLock)
         {
-            var key = pair.Key;
-            var value = pair.Value;
-            if (value is null) return;
-
-            // 1. Outgoing HTTP Client Requests (Start / Stop / Exception)
-            if (_options.EnableHttpTracking && !RuntimeLensActivityContext.IsHttpSuppressed)
+            if (!_disposed)
             {
-                if (key.EndsWith("HttpRequestOut.Start", StringComparison.Ordinal))
-                {
-                    var req = GetProperty<object>(value, "Request");
-                    if (req != null) TrackStart(RuntimeHelpers.GetHashCode(req));
-                    return;
-                }
-
-                if (key.EndsWith("HttpRequestOut.Stop", StringComparison.Ordinal))
-                {
-                    HandleHttpOutStop(value);
-                    return;
-                }
-            }
-
-            // 2. SQL Client / EF Core Database Commands (Before / After / Error)
-            if (_options.EnableSqlTracking && !RuntimeLensActivityContext.IsSqlSuppressed)
-            {
-                if (key.EndsWith("WriteCommandBefore", StringComparison.Ordinal) ||
-                    key.EndsWith(".CommandBefore", StringComparison.OrdinalIgnoreCase) ||
-                    key == "Microsoft.EntityFrameworkCore.Database.Command.CommandExecuting")
-                {
-                    var cmd = GetProperty<object>(value, "Command");
-                    if (cmd != null) TrackStart(RuntimeHelpers.GetHashCode(cmd));
-                    return;
-                }
-
-                if (key.EndsWith("WriteCommandAfter", StringComparison.Ordinal) ||
-                    key.EndsWith(".CommandAfter", StringComparison.OrdinalIgnoreCase) ||
-                    key == "Microsoft.EntityFrameworkCore.Database.Command.CommandExecuted")
-                {
-                    HandleSqlCompleted(value, isError: false);
-                    return;
-                }
-
-                if (key.EndsWith("WriteCommandError", StringComparison.Ordinal) ||
-                    key.EndsWith(".CommandError", StringComparison.OrdinalIgnoreCase) ||
-                    key == "Microsoft.EntityFrameworkCore.Database.Command.CommandError")
-                {
-                    HandleSqlCompleted(value, isError: true);
-                    return;
-                }
-            }
-
-            // 3. StackExchange.Redis Diagnostic Events
-            if (_options.EnableRedisTracking && !RuntimeLensActivityContext.IsRedisSuppressed &&
-                key.StartsWith("StackExchange.Redis", StringComparison.OrdinalIgnoreCase))
-            {
-                HandleRedisEvent(value);
+                _subscriptions.Add(subscription);
+                return;
             }
         }
-        catch
-        {
-            // Isolate listener errors completely
-        }
+        subscription.Dispose();
     }
 
-    private void HandleHttpOutStop(object payload)
-    {
-        var request = GetProperty<object>(payload, "Request");
-        if (request is null) return;
+    #region HttpClient
 
-        var url = GetProperty<object>(request, "RequestUri")?.ToString() ?? string.Empty;
-        if (IsIgnoredUrl(url))
+    private bool IsHttpEventEnabled(string name, object? request, object? _)
+    {
+        if (name is HttpRequestOutStop or HttpException) return true;
+        if (name != HttpRequestOut) return false;
+
+        // Returning false avoids an extra activity for calls that would not be recorded and have no ambient trace.
+        if (RuntimeLensActivityContext.IsHttpSuppressed || !_core!.CanCaptureDependency()) return false;
+        return request is not HttpRequestMessage message || !IsIgnoredUrl(message.RequestUri);
+    }
+
+    private void OnHttpEvent(string name, object payload)
+    {
+        var activity = Activity.Current;
+        if (activity is null || activity.OperationName != HttpRequestOut) return;
+
+        if (name == HttpException)
         {
-            _inFlight.TryRemove(RuntimeHelpers.GetHashCode(request), out _);
+            if (PropertyReader.Get(payload, "Exception") is Exception exception) ActivityMarkers.SetException(activity, exception);
             return;
         }
 
-        var response = GetProperty<object>(payload, "Response");
-        var method = GetProperty<object>(request, "Method")?.ToString() ?? "GET";
-        var statusCode = response != null ? ConvertToInt(GetProperty<object>(response, "StatusCode"), 200) : 0;
-        var taskStatus = GetProperty<object>(payload, "RequestTaskStatus")?.ToString() ?? string.Empty;
-        var isFaulted = taskStatus.Equals("Faulted", StringComparison.OrdinalIgnoreCase);
-        var isCanceled = taskStatus.Equals("Canceled", StringComparison.OrdinalIgnoreCase);
+        if (name != HttpRequestOutStop || RuntimeLensActivityContext.IsHttpSuppressed) return;
+        if (PropertyReader.Get(payload, "Request") is not HttpRequestMessage request || IsIgnoredUrl(request.RequestUri)) return;
 
-        var (durationMs, startUtc) = CompleteStart(RuntimeHelpers.GetHashCode(request));
-        string host = string.Empty;
-        if (Uri.TryCreate(url, UriKind.Absolute, out var uri))
+        if (activity.Parent is { Kind: ActivityKind.Client } parent && ActivityMarkers.IsCaptured(parent))
         {
-            host = uri.Authority;
+            // Transport of a client library that is already recorded (Elasticsearch, gRPC, Azure SDK): do not count the call
+            // twice, but keep the propagated identifier so that the called service still links to its caller.
+            ActivityMarkers.SetWireSpanId(parent, activity.SpanId.ToHexString());
+            return;
         }
 
-        var coreEngine = _engine as RuntimeLensEngine;
-        var safeUrl = coreEngine != null ? coreEngine.Masker.MaskUrl(url) : url;
-        var opName = string.IsNullOrEmpty(host) ? $"HTTP {method} {safeUrl}" : $"HTTP {method} {host}{uri?.AbsolutePath}";
+        var response = PropertyReader.Get(payload, "Response") as HttpResponseMessage;
+        var status = PropertyReader.Get(payload, "RequestTaskStatus") is TaskStatus taskStatus ? taskStatus : TaskStatus.RanToCompletion;
+        var captured = ActivityMarkers.GetException(activity);
+        var isFaulted = status == TaskStatus.Faulted;
+        var isCanceled = status == TaskStatus.Canceled;
 
-        using var scope = coreEngine != null
-            ? coreEngine.StartInternalScope(opName, "HTTP", startUtc)
-            : _engine.StartScope(opName, "HTTP");
+        var uri = request.RequestUri;
+        var method = request.Method.Method;
+        var host = uri is { IsAbsoluteUri: true } ? uri.Authority : string.Empty;
+        var path = uri is { IsAbsoluteUri: true } ? uri.AbsolutePath : uri?.ToString() ?? string.Empty;
+        var statusCode = response != null ? (int)response.StatusCode : 0;
 
-        scope.AddTag("http.client.method", method);
-        scope.AddTag("http.client.host", host);
-        scope.AddTag("http.client.url", safeUrl);
-        scope.AddTag("http.client.status_code", statusCode.ToString());
-        scope.AddTag("dependency.type", "HTTP");
+        var error = isCanceled ? "Outgoing HTTP request timed out or was canceled."
+            : isFaulted ? captured?.Message ?? "Outgoing HTTP request failed."
+            : string.Empty;
 
-        if (scope is RuntimeLensScope rlScope)
+        var span = new TraceSnapshot
         {
-            rlScope.SetExplicitDuration(durationMs);
-            rlScope.SetHttpDetails(new HttpDiagnosticInfo
+            OperationName = $"HTTP {method} {host}{path}",
+            Category = TelemetryCategories.HttpClient,
+            Kind = TelemetrySpanKind.Client,
+            StartTimestampUtc = activity.StartTimeUtc,
+            DurationMs = GetDurationMs(activity),
+            HttpStatusCode = statusCode > 0 ? statusCode : null,
+            HttpDetails = new HttpDiagnosticInfo
             {
                 Method = method,
-                Url = safeUrl,
+                Url = uri?.ToString() ?? string.Empty,
                 Host = host,
                 StatusCode = statusCode,
-                DurationMs = durationMs,
+                DurationMs = GetDurationMs(activity),
                 IsOutgoing = true,
                 IsTimeout = isCanceled,
-                ErrorMessage = isFaulted ? "Outgoing HTTP request faulted." : (isCanceled ? "Outgoing HTTP request timed out or canceled." : string.Empty)
-            });
-
-            if (isFaulted || isCanceled)
-            {
-                rlScope.Snapshot.Exception ??= new DiagnosticExceptionInfo
-                {
-                    Type = isCanceled ? nameof(TimeoutException) : "HttpRequestException",
-                    Message = isCanceled ? $"Outgoing HTTP {method} to {host} timed out/canceled." : $"Outgoing HTTP {method} to {host} failed."
-                };
+                ErrorMessage = error
             }
+        };
+
+        span.Tags.Add(new DiagnosticTag("http.client.method", method));
+        span.Tags.Add(new DiagnosticTag("http.client.host", host));
+
+        if (isFaulted || isCanceled)
+        {
+            span.Exception = captured != null && isFaulted
+                ? DiagnosticExceptionInfo.FromException(captured)
+                : new DiagnosticExceptionInfo { Type = isCanceled ? typeof(TaskCanceledException).FullName! : typeof(HttpRequestException).FullName!, Message = error };
         }
 
+        _core!.CaptureDependency(span, activity);
         _engine.Metrics.Counter("http.client.requests", "count").Increment();
-        _engine.Metrics.Histogram("http.client.duration", "ms").Record(durationMs);
+        _engine.Metrics.Histogram("http.client.duration", "ms").Record(span.DurationMs);
     }
 
-    private void HandleSqlCompleted(object payload, bool isError)
+    private static double GetDurationMs(Activity activity)
+        => (activity.Duration > TimeSpan.Zero ? activity.Duration : DateTime.UtcNow - activity.StartTimeUtc).TotalMilliseconds;
+
+    private bool IsIgnoredUrl(Uri? uri)
     {
-        var command = GetProperty<object>(payload, "Command");
-        if (command is null) return;
+        if (uri is null) return true;
+        var path = uri.IsAbsoluteUri ? uri.AbsolutePath : uri.OriginalString;
+        if (NoiseFilter.IsNoisePath(path)) return true;
 
-        var commandText = GetProperty<string>(command, "CommandText") ?? "SQL Command";
-        var commandType = GetProperty<object>(command, "CommandType")?.ToString() ?? "Text";
-        var connection = GetProperty<object>(command, "Connection");
-        var database = GetProperty<string>(command, "Database")
-            ?? (connection != null ? GetProperty<string>(connection, "Database") : null)
-            ?? string.Empty;
-        var dataSource = connection != null ? GetProperty<string>(connection, "DataSource") ?? string.Empty : string.Empty;
-        var exception = isError ? GetProperty<Exception>(payload, "Exception") : null;
-
-        var (durationMs, startUtc) = CompleteStart(RuntimeHelpers.GetHashCode(command));
-        var payloadDuration = GetProperty<TimeSpan>(payload, "Duration");
-        if (payloadDuration > TimeSpan.Zero)
-        {
-            durationMs = payloadDuration.TotalMilliseconds;
-        }
-
-        var coreEngine = _engine as RuntimeLensEngine;
-        var maskedSql = coreEngine != null ? coreEngine.Masker.MaskSql(commandText) : commandText;
-        var dbLabel = string.IsNullOrWhiteSpace(database) ? "SQL" : database;
-
-        using var scope = coreEngine != null
-            ? coreEngine.StartInternalScope($"SQL {dbLabel}", "SQL", startUtc)
-            : _engine.StartScope($"SQL {dbLabel}", "SQL");
-
-        scope.AddTag("db.statement", maskedSql);
-        scope.AddTag("dependency.type", "SQL");
-        if (!string.IsNullOrEmpty(database)) scope.AddTag("db.name", database);
-        if (!string.IsNullOrEmpty(dataSource)) scope.AddTag("db.system", dataSource);
-
-        if (exception != null)
-        {
-            scope.TrackException(exception);
-        }
-
-        if (scope is RuntimeLensScope rlScope)
-        {
-            rlScope.SetExplicitDuration(durationMs);
-            rlScope.SetSqlDetails(new SqlDiagnosticInfo
-            {
-                CommandText = maskedSql,
-                CommandType = commandType,
-                Database = database,
-                DataSource = dataSource,
-                Provider = command.GetType().Namespace ?? "SqlClient",
-                DurationMs = durationMs,
-                IsSuccess = !isError && exception is null,
-                ErrorMessage = exception?.Message ?? string.Empty
-            });
-        }
-
-        _engine.Metrics.Counter("db.client.queries", "count").Increment();
-        _engine.Metrics.Histogram("db.client.duration", "ms").Record(durationMs);
-    }
-
-    private void HandleRedisEvent(object payload)
-    {
-        var command = GetProperty<string>(payload, "Command") ?? "REDIS";
-        var key = GetProperty<string>(payload, "Key") ?? string.Empty;
-        var endpoint = GetProperty<string>(payload, "EndPoint") ?? string.Empty;
-        var elapsed = GetProperty<TimeSpan>(payload, "ElapsedTime");
-        var durationMs = elapsed > TimeSpan.Zero ? elapsed.TotalMilliseconds : (Activity.Current?.Duration.TotalMilliseconds ?? 0.0);
-        var exception = GetProperty<Exception>(payload, "Exception");
-
-        var coreEngine = _engine as RuntimeLensEngine;
-        using var scope = coreEngine != null
-            ? coreEngine.StartInternalScope($"REDIS {command}", "REDIS")
-            : _engine.StartScope($"REDIS {command}", "REDIS");
-
-        scope.AddTag("redis.command", command);
-        scope.AddTag("dependency.type", "REDIS");
-        if (!string.IsNullOrEmpty(key)) scope.AddTag("redis.key", key);
-        if (exception != null) scope.TrackException(exception);
-
-        if (scope is RuntimeLensScope rlScope)
-        {
-            if (durationMs > 0) rlScope.SetExplicitDuration(durationMs);
-            rlScope.SetRedisDetails(new RedisDiagnosticInfo
-            {
-                Command = command,
-                Key = key,
-                Endpoint = endpoint,
-                DurationMs = durationMs,
-                IsSuccess = exception is null,
-                IsTimeout = exception is TimeoutException,
-                ErrorMessage = exception?.Message ?? string.Empty
-            });
-        }
-
-        _engine.Metrics.Counter("redis.client.commands", "count").Increment();
-        _engine.Metrics.Histogram("redis.client.duration", "ms").Record(durationMs);
-    }
-
-    private void TrackStart(int hashKey)
-    {
-        // Cap in-flight dictionary size defensively to prevent unbounded leaks on orphaned Start events
-        if (_inFlight.Count > 4096)
-        {
-            _inFlight.Clear();
-        }
-        _inFlight[hashKey] = new InFlightState(RuntimeHelper.GetTimestamp(), DateTime.UtcNow);
-    }
-
-    private (double DurationMs, DateTime StartUtc) CompleteStart(int hashKey)
-    {
-        if (_inFlight.TryRemove(hashKey, out var state))
-        {
-            return (RuntimeHelper.GetElapsedMilliseconds(state.StartTimestamp), state.StartUtc);
-        }
-
-        var activity = Activity.Current;
-        if (activity != null && activity.Duration > TimeSpan.Zero)
-        {
-            return (activity.Duration.TotalMilliseconds, activity.StartTimeUtc);
-        }
-
-        return (0.0, DateTime.UtcNow);
-    }
-
-    private bool IsIgnoredUrl(string url)
-    {
-        if (string.IsNullOrEmpty(url)) return true;
-        if (NoiseFilter.IsNoisePath(url)) return true;
-
-        var path = url;
-        if (Uri.TryCreate(url, UriKind.Absolute, out var uri))
-        {
-            path = uri.AbsolutePath;
-        }
-
-        if (!_options.Filters.TrackDashboardRequests &&
-            RuntimeHelper.MatchesPathPrefix(path, _options.Filters.DashboardRoutePrefix))
+        // Telemetry exporters must not generate telemetry about themselves.
+        if (path.EndsWith("/v1/traces", StringComparison.Ordinal) ||
+            path.EndsWith("/v1/metrics", StringComparison.Ordinal) ||
+            path.EndsWith("/v1/logs", StringComparison.Ordinal) ||
+            path.StartsWith("/opentelemetry.proto.collector.", StringComparison.Ordinal))
         {
             return true;
         }
 
-        foreach (var ignored in _options.Filters.IgnoredPaths)
+        var filters = _options.Filters;
+        if (!filters.TrackDashboardRequests && RuntimeHelper.MatchesPathPrefix(path, filters.DashboardRoutePrefix)) return true;
+
+        if (filters.IgnoredPaths.Count > 0)
         {
-            if (RuntimeHelper.MatchesPathPrefix(path, ignored) || RuntimeHelper.ContainsIgnoreCase(url, ignored))
-                return true;
+            foreach (var ignored in filters.IgnoredPaths)
+            {
+                if (RuntimeHelper.MatchesPathPrefix(path, ignored) || RuntimeHelper.ContainsIgnoreCase(uri.OriginalString, ignored)) return true;
+            }
         }
 
         return false;
     }
 
-    private static int ConvertToInt(object? val, int fallback)
+    #endregion
+
+    #region SQL
+
+    private static bool IsSqlClientEvent(string name)
+        => name.EndsWith(".WriteCommandBefore", StringComparison.Ordinal) ||
+           name.EndsWith(".WriteCommandAfter", StringComparison.Ordinal) ||
+           name.EndsWith(".WriteCommandError", StringComparison.Ordinal);
+
+    private void OnSqlClientEvent(string name, object payload)
     {
-        if (val is null) return fallback;
-        if (val is int i) return i;
-        try { return Convert.ToInt32(val); } catch { return fallback; }
+        if (RuntimeLensActivityContext.IsSqlProviderSuppressed || !_core!.CanCaptureDependency()) return;
+        if (PropertyReader.Get(payload, "Command") is not DbCommand command) return;
+
+        if (name.EndsWith("Before", StringComparison.Ordinal))
+        {
+            var start = _sqlCommands.GetValue(command, static _ => new CommandStart());
+            start.Timestamp = RuntimeHelper.GetTimestamp();
+            start.StartUtc = DateTime.UtcNow;
+            return;
+        }
+
+        if (!_sqlCommands.TryGetValue(command, out var started) || started.Timestamp == 0) return;
+        var durationMs = RuntimeHelper.GetElapsedMilliseconds(started.Timestamp);
+        started.Timestamp = 0;
+
+        var exception = name.EndsWith("Error", StringComparison.Ordinal) ? PropertyReader.Get(payload, "Exception") as Exception : null;
+        CaptureCommand(_core, command, started.StartUtc, durationMs, exception);
     }
 
-#if NET6_0_OR_GREATER
-    [UnconditionalSuppressMessage("Trimming", "IL2075:ReflectionToHeader", Justification = "DiagnosticListener payload inspection requires dynamic property access.")]
-#endif
-    private static T? GetProperty<T>(object target, string propertyName)
+    private void OnEfCoreEvent(string name, object payload)
     {
-        if (target is null) return default;
-        var prop = target.GetType().GetProperty(propertyName);
-        if (prop != null)
+        if (name == EfExecuting)
         {
-            var val = prop.GetValue(target);
-            if (val is T typedVal) return typedVal;
-            if (val != null)
-            {
-                try { return (T)Convert.ChangeType(val, typeof(T)); } catch { }
-            }
+            // EF Core reports the command itself; silence the ADO.NET provider until the command completes.
+            if (!RuntimeLensActivityContext.IsSqlSuppressed) RuntimeLensActivityContext.SetSqlProviderSuppressed(true);
+            return;
         }
-        return default;
+
+        RuntimeLensActivityContext.SetSqlProviderSuppressed(false);
+        if (RuntimeLensActivityContext.IsSqlSuppressed || !_core!.CanCaptureDependency()) return;
+        if (PropertyReader.Get(payload, "Command") is not DbCommand command || InterceptedCommands.TryGetValue(command, out _)) return;
+
+        var duration = PropertyReader.Get(payload, "Duration") is TimeSpan elapsed ? elapsed : TimeSpan.Zero;
+        var startUtc = PropertyReader.Get(payload, "StartTime") is DateTimeOffset startTime ? startTime.UtcDateTime : DateTime.UtcNow - duration;
+        var exception = name switch
+        {
+            EfError => PropertyReader.Get(payload, "Exception") as Exception ?? new InvalidOperationException("Database command failed."),
+            EfCanceled => new OperationCanceledException("Database command was canceled."),
+            _ => null
+        };
+
+        CaptureCommand(_core, command, startUtc, duration.TotalMilliseconds, exception);
     }
+
+    /// <summary>
+    /// Excludes a command that is reported by the EF Core interceptor. The command itself is marked because execution
+    /// context changes made inside an interceptor are not guaranteed to reach the completion event.
+    /// </summary>
+    internal static void MarkIntercepted(DbCommand command) => InterceptedCommands.GetValue(command, static _ => InterceptedMarker);
+
+    /// <summary>
+    /// Records a completed ADO.NET command as a database span.
+    /// </summary>
+    internal static void CaptureCommand(RuntimeLensEngine engine, DbCommand command, DateTime startUtc, double durationMs, Exception? exception)
+    {
+        var connection = command.Connection;
+        CaptureSql(engine, new SqlDiagnosticInfo
+        {
+            CommandText = command.CommandText ?? string.Empty,
+            CommandType = GetCommandTypeName(command.CommandType),
+            Database = connection?.Database ?? string.Empty,
+            DataSource = connection?.DataSource ?? string.Empty,
+            Provider = command.GetType().Namespace ?? "ADO.NET",
+            DurationMs = durationMs,
+            IsSuccess = exception is null,
+            ErrorMessage = exception?.Message ?? string.Empty
+        }, startUtc, exception != null ? DiagnosticExceptionInfo.FromException(exception) : null);
+    }
+
+    internal static void CaptureSql(
+        RuntimeLensEngine engine,
+        SqlDiagnosticInfo details,
+        DateTime startUtc,
+        DiagnosticExceptionInfo? exception,
+        Activity? activity = null,
+        Action<TraceSnapshot>? enrich = null)
+    {
+        var label = string.IsNullOrWhiteSpace(details.Database) ? "SQL" : details.Database;
+        var span = new TraceSnapshot
+        {
+            OperationName = $"SQL {label}",
+            Category = TelemetryCategories.Sql,
+            Kind = TelemetrySpanKind.Client,
+            StartTimestampUtc = startUtc,
+            DurationMs = details.DurationMs,
+            SqlDetails = details,
+            Exception = exception
+        };
+        enrich?.Invoke(span);
+        engine.CaptureDependency(span, activity);
+
+        engine.Metrics.Counter("db.client.queries", "count").Increment();
+        engine.Metrics.Histogram("db.client.duration", "ms").Record(details.DurationMs);
+    }
+
+    private static string GetCommandTypeName(CommandType type) => type switch
+    {
+        CommandType.StoredProcedure => nameof(CommandType.StoredProcedure),
+        CommandType.TableDirect => nameof(CommandType.TableDirect),
+        _ => nameof(CommandType.Text)
+    };
+
+    #endregion
 
     public void OnCompleted() { }
     public void OnError(Exception error) { }
 
     public void Dispose()
     {
-        lock (_subLock)
+        List<IDisposable> subscriptions;
+        lock (_subscriptionLock)
         {
             if (_disposed) return;
             _disposed = true;
-
-            foreach (var sub in _subscriptions)
-            {
-                try { sub.Dispose(); } catch { }
-            }
+            subscriptions = new List<IDisposable>(_subscriptions);
             _subscriptions.Clear();
-            _inFlight.Clear();
         }
+
+        foreach (var subscription in subscriptions)
+        {
+            try { subscription.Dispose(); } catch { }
+        }
+    }
+
+    /// <summary>
+    /// Forwards events of one listener and isolates the host from collector failures.
+    /// </summary>
+    private sealed class EventObserver : IObserver<KeyValuePair<string, object?>>
+    {
+        private readonly Action<string, object> _handler;
+
+        public EventObserver(Action<string, object> handler) => _handler = handler;
+
+        public void OnNext(KeyValuePair<string, object?> value)
+        {
+            if (value.Value is null) return;
+            try { _handler(value.Key, value.Value); } catch { }
+        }
+
+        public void OnCompleted() { }
+        public void OnError(Exception error) { }
+    }
+
+    /// <summary>
+    /// Reads public properties of diagnostic payloads, whose types are internal to the emitting library.
+    /// </summary>
+    private static class PropertyReader
+    {
+        private static readonly ConcurrentDictionary<(Type Type, string Name), PropertyInfo?> Cache = new();
+
+        public static object? Get(object target, string name)
+            => Cache.GetOrAdd((target.GetType(), name), static key => Find(key.Type, key.Name))?.GetValue(target);
+
+#if NET6_0_OR_GREATER
+        [UnconditionalSuppressMessage("Trimming", "IL2070", Justification = "Emitting libraries preserve the members of their diagnostic payloads.")]
+#endif
+        private static PropertyInfo? Find(Type type, string name) => type.GetProperty(name, BindingFlags.Public | BindingFlags.Instance);
     }
 }

@@ -1,13 +1,11 @@
 using System.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Options;
 using OpenTelemetry;
 using OpenTelemetry.Metrics;
 using OpenTelemetry.Resources;
 using OpenTelemetry.Trace;
 using RuntimeLens.Abstractions;
-using RuntimeLens.Abstractions.Models;
-using RuntimeLens.Options;
+using RuntimeLens.Collectors;
 using RuntimeLens.Tracing;
 
 namespace RuntimeLens.OpenTelemetry;
@@ -44,100 +42,64 @@ public sealed class RuntimeLensOpenTelemetryOptions
 }
 
 /// <summary>
-/// OpenTelemetry <see cref="BaseProcessor{T}"/> that bridges external <see cref="Activity"/> spans into RuntimeLens
-/// while preventing feedback loops and duplicate HTTP/SQL/Redis spans.
+/// OpenTelemetry <see cref="BaseProcessor{T}"/> that brings activities of additional sources into RuntimeLens. Activities that
+/// the built-in collectors already record are skipped, so both pipelines can run side by side.
 /// </summary>
 public sealed class RuntimeLensActivityProcessor : BaseProcessor<Activity>
 {
-    private readonly IRuntimeLens _engine;
+    private readonly RuntimeLensEngine? _engine;
+    private readonly ActivitySpanConverter? _converter;
     private readonly RuntimeLensOpenTelemetryOptions _options;
-
-    private static readonly HashSet<string> NativeDuplicateSources = new(StringComparer.OrdinalIgnoreCase)
-    {
-        RuntimeLensActivityContext.ActivitySourceName,
-        "Microsoft.AspNetCore",
-        "System.Net.Http",
-        "Microsoft.Data.SqlClient",
-        "System.Data.SqlClient",
-        "Microsoft.EntityFrameworkCore",
-        "StackExchange.Redis"
-    };
 
     public RuntimeLensActivityProcessor(IRuntimeLens engine, RuntimeLensOpenTelemetryOptions? options = null)
     {
-        _engine = engine ?? throw new ArgumentNullException(nameof(engine));
+        if (engine is null) throw new ArgumentNullException(nameof(engine));
+        _engine = engine as RuntimeLensEngine;
+        _converter = _engine != null ? new ActivitySpanConverter(_engine) : null;
         _options = options ?? new RuntimeLensOpenTelemetryOptions();
+    }
+
+    public override void OnStart(Activity data)
+    {
+        try
+        {
+            if (data != null && ShouldBridge(data) && _engine!.CanCaptureDependency()) ActivityMarkers.Claim(data, this, _engine);
+        }
+        catch
+        {
+            // Never disrupt the OpenTelemetry pipeline
+        }
     }
 
     public override void OnEnd(Activity data)
     {
-        if (data is null || !_options.BridgeExternalActivitiesToRuntimeLens)
-            return;
-
-        // Always skip RuntimeLens's own ActivitySource to prevent infinite recursion
-        if (string.Equals(data.Source.Name, RuntimeLensActivityContext.ActivitySourceName, StringComparison.OrdinalIgnoreCase))
-            return;
-
-        // Prevent duplicate spans when RuntimeLens native HTTP/SQL/Redis instrumentation is also enabled
-        if (_options.AvoidDuplicateInstrumentation && NativeDuplicateSources.Contains(data.Source.Name))
-            return;
-
         try
         {
-            var snapshot = new TraceSnapshot
-            {
-                TraceId = data.TraceId.ToString(),
-                SpanId = data.SpanId.ToString(),
-                ParentSpanId = data.ParentSpanId != default ? data.ParentSpanId.ToString() : string.Empty,
-                OperationName = string.IsNullOrWhiteSpace(data.DisplayName) ? data.OperationName : data.DisplayName,
-                Category = string.IsNullOrWhiteSpace(data.Source.Name) ? "OpenTelemetry" : data.Source.Name,
-                StartTimestampUtc = data.StartTimeUtc,
-                DurationMs = Math.Max(0.0, data.Duration.TotalMilliseconds),
-                ThreadId = Environment.CurrentManagedThreadId
-            };
-
-            snapshot.CallTree = new CallTreeNode
-            {
-                Id = snapshot.SpanId,
-                OperationName = snapshot.OperationName,
-                Component = snapshot.Category,
-                StartTimestampUtc = snapshot.StartTimestampUtc,
-                DurationMs = snapshot.DurationMs
-            };
-
-            foreach (var tag in data.TagObjects)
-            {
-                if (!string.IsNullOrEmpty(tag.Key) && tag.Value != null)
-                {
-                    var strVal = tag.Value.ToString() ?? string.Empty;
-                    snapshot.Tags.Add(new DiagnosticTag(tag.Key, strVal));
-                }
-            }
-
-            foreach (var bag in data.Baggage)
-            {
-                if (!string.IsNullOrEmpty(bag.Key) && bag.Value != null)
-                {
-                    snapshot.Baggage[bag.Key] = bag.Value;
-                }
-            }
-
-            if (data.Status == ActivityStatusCode.Error)
-            {
-                snapshot.Exception = new DiagnosticExceptionInfo
-                {
-                    Type = "OpenTelemetryError",
-                    Message = string.IsNullOrWhiteSpace(data.StatusDescription) ? "Activity ended with Error status." : data.StatusDescription!
-                };
-            }
-
-            _engine.CaptureSnapshot(snapshot);
+            if (data != null && ActivityMarkers.IsOwnedBy(data, this)) _converter!.Capture(data);
         }
         catch
         {
-            // Never disrupt OpenTelemetry pipeline on bridge error
+            // Never disrupt the OpenTelemetry pipeline
         }
     }
+
+    private bool ShouldBridge(Activity activity)
+    {
+        if (_engine is null || !_options.BridgeExternalActivitiesToRuntimeLens) return false;
+
+        var source = activity.Source.Name;
+        if (source.Equals(RuntimeLensActivityContext.ActivitySourceName, StringComparison.OrdinalIgnoreCase)) return false;
+        return !_options.AvoidDuplicateInstrumentation || !IsRecordedNatively(source);
+    }
+
+    // Redis is not listed: a connection supports one profiler, so either OpenTelemetry or RuntimeLens records its commands.
+    private static bool IsRecordedNatively(string source)
+        => source is "System.Net.Http" or "Microsoft.EntityFrameworkCore" or "Microsoft.Data.SqlClient" or "System.Data.SqlClient" ||
+           source.StartsWith("Microsoft.AspNetCore", StringComparison.OrdinalIgnoreCase) ||
+           source.StartsWith("OpenTelemetry.Instrumentation.AspNetCore", StringComparison.Ordinal) ||
+           source.StartsWith("OpenTelemetry.Instrumentation.Http", StringComparison.Ordinal) ||
+           source.StartsWith("OpenTelemetry.Instrumentation.SqlClient", StringComparison.Ordinal) ||
+           source.StartsWith("OpenTelemetry.Instrumentation.EntityFrameworkCore", StringComparison.Ordinal);
 }
 
 public static class RuntimeLensOpenTelemetryExtensions
@@ -176,7 +138,7 @@ public static class RuntimeLensOpenTelemetryExtensions
                 var attrs = new List<KeyValuePair<string, object>>
                 {
                     new("telemetry.distro.name", "RuntimeLens"),
-                    new("telemetry.distro.version", "2.0.0")
+                    new("telemetry.distro.version", typeof(RuntimeLensEngine).Assembly.GetName().Version?.ToString(3) ?? string.Empty)
                 };
 
                 foreach (var kv in otelOptions.ResourceAttributes)

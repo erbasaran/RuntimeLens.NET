@@ -2,7 +2,7 @@
 
 **Zero-dependency contracts, telemetry models, alerting/notification DTOs, and extensibility interfaces for [RuntimeLens](https://github.com/erbasaran/RuntimeLens.NET).**
 
-Install this lightweight package in domain/application class libraries, custom storage or alert notification plugins, or remote client services that forward `TelemetryIngestBatch` payloads to a RuntimeLens Central Collector — without taking dependencies on ASP.NET Core, SQLite, or the Dashboard UI.
+Install this lightweight package in domain/application class libraries, and custom storage or alert notification plugins, without taking dependencies on ASP.NET Core, SQLite, or the Dashboard UI.
 
 ## Installation
 
@@ -10,15 +10,15 @@ Install this lightweight package in domain/application class libraries, custom s
 dotnet add package RuntimeLens.Abstractions
 ```
 
-**Supported Target Frameworks:** `netstandard2.0`, `net8.0`, `net9.0`, `net10.0` · **Zero Third-Party Dependencies**
+**Supported Target Frameworks:** `netstandard2.0`, `net8.0`, `net9.0`, `net10.0`, `net11.0` · **Zero Third-Party Dependencies**
 
 ## What's Included
 
 - **Core instrumentation interfaces**: `IRuntimeLens`, `ISpanScope`, `IMetricsRegistry`, `IDataMasker`
-- **Storage & persistence contracts**: `IRuntimeLensStore`, `IStorageProvider`, `ITelemetryRollupStore`, `IRuntimeLensUserStore`, `INotificationConfigStore`, `IExportProvider`
+- **Storage & persistence contracts**: `IRuntimeLensStore`, `IStorageProvider`, `ISpanRollupStore`, `IServiceLinkStore`, `IRuntimeLensUserStore`, `INotificationConfigStore`, `IExportProvider`
 - **Alerting, filtering & plugin contracts**: `IDiagnosticRule`, `IAlertRule`, `INotificationProvider`, `ISamplingStrategy`, `IRuntimeLensFilter`, `IPlugin`
 - **Telemetry & security models**:
-  - `TraceSnapshot`, `CallTreeNode`, `LogRecord`, `MetricPoint`, `RuntimeMetricsSnapshot`, `DiagnosticAlert`, `TelemetryIngestBatch`, `RetentionPolicy`, `HourlyTelemetryRollup`
+  - `TraceSnapshot`, `CallTreeNode`, `LogRecord`, `MetricPoint`, `RuntimeMetricsSnapshot`, `DiagnosticAlert`, `TelemetryIngestBatch`, `RetentionPolicy`, `SpanRollup`
   - `AlertNotificationSettings`, `AlertNotificationChannel` (`Email`, `Webhook`, `Telegram`, per-channel `CooldownMinutes` & `ServiceFilter`), `NotificationDeliveryRecord`
   - `DashboardUser` (roles + `AllServicesAccess` / `AllowedServices`), `DashboardAuditEntry`, `DashboardDefinition`
 
@@ -40,34 +40,13 @@ public sealed class OrderProcessor(IRuntimeLens runtimeLens)
 }
 ```
 
-## Example 2: Forwarding Telemetry Batches to a Central Collector
+## Example 2: Consuming a Message
+
+`StartConsumerScope` continues the trace of the sender, for brokers without built-in support:
 
 ```csharp
-using System.Net.Http.Json;
-using RuntimeLens.Abstractions.Models;
-
-var batch = new TelemetryIngestBatch
-{
-    ServiceName = "InventoryWorker",
-    Environment = "Production",
-    InstanceId = Environment.MachineName,
-    Logs =
-    {
-        new LogRecord
-        {
-            Severity = LogSeverity.Information,
-            Category = "InventorySync",
-            Message = "Synchronized 142 SKUs"
-        }
-    }
-};
-
-using var request = new HttpRequestMessage(HttpMethod.Post, "https://ops-host/runtimelens/ingest")
-{
-    Content = JsonContent.Create(batch)
-};
-request.Headers.Add("X-RuntimeLens-ApiKey", apiKey);
-await httpClient.SendAsync(request);
+using var scope = runtimeLens.StartConsumerScope("ibmmq", "ORDERS.IN", traceParent: message.GetStringProperty("traceparent"));
+await handler.HandleAsync(message);
 ```
 
 ## Example 3: Custom Alert Notification Provider

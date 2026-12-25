@@ -6,6 +6,7 @@ using System.Text;
 using System.Text.Json;
 using AwesomeAssertions;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.TestHost;
@@ -82,8 +83,8 @@ public class AuthUsersAuditIntegrationTests
             var htmlResp = await client.GetAsync("/runtimelens", ct);
             htmlResp.StatusCode.Should().Be(HttpStatusCode.OK);
             var html = await htmlResp.Content.ReadAsStringAsync(ct);
-            html.Should().Contain("userManagementEnabled: 'false' === 'true'");
-            html.Should().Contain("loginMode: 'false' === 'true'");
+            html.Should().Contain("\"userManagementEnabled\":false");
+            html.Should().Contain("\"loginMode\":false");
 
             (await client.GetAsync("/runtimelens/api/users", ct)).StatusCode.Should().Be(HttpStatusCode.NotFound);
             (await client.GetAsync("/runtimelens/api/audit", ct)).StatusCode.Should().Be(HttpStatusCode.NotFound);
@@ -113,7 +114,7 @@ public class AuthUsersAuditIntegrationTests
         var okResp = await client.SendAsync(req, ct);
         okResp.StatusCode.Should().Be(HttpStatusCode.OK);
         var html = await okResp.Content.ReadAsStringAsync(ct);
-        html.Should().Contain("userManagementEnabled: 'false' === 'true'");
+        html.Should().Contain("\"userManagementEnabled\":false");
 
         // User management & audit APIs MUST return 404 on InMemory storage
         using var usersReq = new HttpRequestMessage(HttpMethod.Get, "/runtimelens/api/users");
@@ -141,10 +142,10 @@ public class AuthUsersAuditIntegrationTests
             var loginPageResp = await client.GetAsync("/runtimelens", ct);
             loginPageResp.StatusCode.Should().Be(HttpStatusCode.OK);
             var loginHtml = await loginPageResp.Content.ReadAsStringAsync(ct);
-            loginHtml.Should().Contain("loginMode: 'true' === 'true'");
-            loginHtml.Should().Contain("userManagementEnabled: 'true' === 'true'");
-            loginHtml.Should().Contain("altchaRequired: 'true' === 'true'");
-            loginHtml.Should().Contain("currentUser: null");
+            loginHtml.Should().Contain("\"loginMode\":true");
+            loginHtml.Should().Contain("\"userManagementEnabled\":true");
+            loginHtml.Should().Contain("\"altchaRequired\":true");
+            loginHtml.Should().Contain("\"currentUser\":null");
 
             // 2. Unauthenticated API calls MUST return 401
             (await client.GetAsync("/runtimelens/api/overview", ct)).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
@@ -470,6 +471,10 @@ public class AuthUsersAuditIntegrationTests
             goodPwResp.StatusCode.Should().Be(HttpStatusCode.OK);
             var refreshedCookie = await LoginAndGetCookieAsync(client, "orders_user", "NewOrdersPass#2026", ct);
 
+            // The password change ends every session which was opened with the old password
+            (await SendWithCookieAsync(client, HttpMethod.Get, "/runtimelens/api/overview?range=1h", ordersCookie, null, ct))
+                .StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+
             // 5. Strict service isolation across Overview, Traces, Trace Detail, Logs, Compare, and Widget Query
             var ovResp = await SendWithCookieAsync(client, HttpMethod.Get, "/runtimelens/api/overview?range=1h", refreshedCookie, null, ct);
             ovResp.StatusCode.Should().Be(HttpStatusCode.OK);
@@ -487,6 +492,13 @@ public class AuthUsersAuditIntegrationTests
             var logsResp = await SendWithCookieAsync(client, HttpMethod.Get, "/runtimelens/api/logs?range=1h", refreshedCookie, null, ct);
             var logsJson = await logsResp.Content.ReadAsStringAsync(ct);
             logsJson.Should().Contain("Order placed successfully").And.NotContain("Card gateway timeout");
+
+            foreach (var view in new[] { "topology", "apm/endpoints", "dependencies", "exceptions", "services", "runtime" })
+            {
+                var viewResp = await SendWithCookieAsync(client, HttpMethod.Get, $"/runtimelens/api/{view}?range=1h", refreshedCookie, null, ct);
+                viewResp.StatusCode.Should().Be(HttpStatusCode.OK);
+                (await viewResp.Content.ReadAsStringAsync(ct)).Should().NotContainEquivalentOf("payments", "{0} must be limited to permitted services", view);
+            }
 
             // Permitted trace detail -> 200 OK
             (await SendWithCookieAsync(client, HttpMethod.Get, "/runtimelens/api/traces/trace-orders-001", refreshedCookie, null, ct))
@@ -518,6 +530,36 @@ public class AuthUsersAuditIntegrationTests
         }
     }
 
+    [Fact]
+    public async Task Session_ShouldSurviveARestartAndRejectForgedTokens()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var directory = CreateTempDir("session_restart");
+        try
+        {
+            string cookie;
+            using (var first = await StartTestHostAsync(Path.Combine(directory, "rl.db"), useSqlite: true, authEnabled: true, ct: ct))
+            {
+                using var client = first.GetTestClient();
+                cookie = await LoginAndGetCookieAsync(client, "rootadmin", "RootSecret#2026", ct);
+            }
+
+            using var second = await StartTestHostAsync(Path.Combine(directory, "rl.db"), useSqlite: true, authEnabled: true, ct: ct);
+            using var restarted = second.GetTestClient();
+            (await SendWithCookieAsync(restarted, HttpMethod.Get, "/runtimelens/api/overview", cookie, null, ct)).StatusCode.Should().Be(HttpStatusCode.OK);
+
+            var name = cookie[..(cookie.IndexOf('=') + 1)];
+            foreach (var forged in new[] { cookie[..^4] + "AAAA", name + "e30.e30", name + "%%%", name + "." })
+            {
+                (await SendWithCookieAsync(restarted, HttpMethod.Get, "/runtimelens/api/overview", forged, null, ct)).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+            }
+        }
+        finally
+        {
+            SafeDeleteDir(directory);
+        }
+    }
+
     private static async Task<IHost> StartTestHostAsync(
         string? sqlitePath,
         bool useSqlite,
@@ -542,6 +584,7 @@ public class AuthUsersAuditIntegrationTests
                     if (useSqlite && !string.IsNullOrEmpty(sqlitePath))
                     {
                         services.AddRuntimeLensSqliteStorage(sqlitePath!);
+                        services.AddDataProtection().PersistKeysToFileSystem(new DirectoryInfo(Path.Combine(Path.GetDirectoryName(sqlitePath)!, "keys")));
                     }
                     services.AddRuntimeLensDashboard(opts =>
                     {
@@ -568,7 +611,7 @@ public class AuthUsersAuditIntegrationTests
         return host;
     }
 
-    private static async Task<string> FetchAndSolveAltchaAsync(HttpClient client, CancellationToken ct)
+    internal static async Task<string> FetchAndSolveAltchaAsync(HttpClient client, CancellationToken ct)
     {
         var resp = await client.GetAsync("/runtimelens/api/auth/altcha", ct);
         resp.StatusCode.Should().Be(HttpStatusCode.OK);
@@ -578,7 +621,7 @@ public class AuthUsersAuditIntegrationTests
         return EncodeSolution(challenge, solution);
     }
 
-    private static async Task<string> LoginAndGetCookieAsync(HttpClient client, string username, string password, CancellationToken ct)
+    internal static async Task<string> LoginAndGetCookieAsync(HttpClient client, string username, string password, CancellationToken ct)
     {
         var solved = await FetchAndSolveAltchaAsync(client, ct);
         var resp = await PostJsonAsync(client, "/runtimelens/api/auth/login", new
@@ -595,7 +638,7 @@ public class AuthUsersAuditIntegrationTests
     private static Task<HttpResponseMessage> PostJsonAsync(HttpClient client, string url, object body, string? cookie, CancellationToken ct)
         => SendWithCookieAsync(client, HttpMethod.Post, url, cookie, body, ct);
 
-    private static Task<HttpResponseMessage> SendWithCookieAsync(HttpClient client, HttpMethod method, string url, string? cookie, object? body, CancellationToken ct)
+    internal static Task<HttpResponseMessage> SendWithCookieAsync(HttpClient client, HttpMethod method, string url, string? cookie, object? body, CancellationToken ct)
     {
         var req = new HttpRequestMessage(method, url);
         if (!string.IsNullOrEmpty(cookie))
@@ -645,14 +688,14 @@ public class AuthUsersAuditIntegrationTests
         return Convert.ToBase64String(Encoding.UTF8.GetBytes(json));
     }
 
-    private static string CreateTempDir(string prefix)
+    internal static string CreateTempDir(string prefix)
     {
         var dir = Path.Combine(Path.GetTempPath(), $"rl_{prefix}_{Guid.NewGuid():N}");
         Directory.CreateDirectory(dir);
         return dir;
     }
 
-    private static void SafeDeleteDir(string dir)
+    internal static void SafeDeleteDir(string dir)
     {
         try { Directory.Delete(dir, recursive: true); } catch { }
     }

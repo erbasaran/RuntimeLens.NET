@@ -2,6 +2,7 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using RuntimeLens.Dashboard.Authentication;
+using RuntimeLens.Dashboard.Localization;
 using RuntimeLens.Dashboard.Middleware;
 using RuntimeLens.Dashboard.Options;
 using RuntimeLens.Dashboard.Security;
@@ -22,10 +23,12 @@ public static class DashboardExtensions
 
         var captured = new DashboardOptions();
         configureOptions?.Invoke(captured);
+        DashboardLocalization.SelectLanguages(captured.Languages); // Reports a misspelled language where it is configured
 
         services.Configure<DashboardOptions>(opts =>
         {
             opts.RoutePrefix = captured.RoutePrefix;
+            opts.Languages = captured.Languages;
             opts.DefaultLanguage = captured.DefaultLanguage;
             opts.DefaultTheme = captured.DefaultTheme;
             opts.DefaultTimeRange = captured.DefaultTimeRange;
@@ -66,6 +69,12 @@ public static class DashboardExtensions
                 opts.Filters.DashboardRoutePrefix = captured.RoutePrefix;
             }
         });
+
+        // Keeps users signed in when the application restarts. Keys configured by the application are used as they are.
+        if (captured.Authentication.Enabled && string.IsNullOrWhiteSpace(captured.Authentication.SessionSigningKey))
+        {
+            services.AddDataProtection();
+        }
 
         services.TryAddSingleton<WidgetQueryEngine>();
         services.TryAddSingleton(_ => new DashboardRateLimiter(captured.Access.RateLimitRequestsPerMinute));

@@ -1,6 +1,4 @@
-using System.Collections.Concurrent;
 using System.Data.Common;
-using System.Runtime.CompilerServices;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
@@ -8,7 +6,9 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
 using RuntimeLens.Abstractions;
 using RuntimeLens.Abstractions.Models;
-using RuntimeLens.Tracing;
+using RuntimeLens.Analytics;
+using RuntimeLens.Collectors;
+using RuntimeLens.Utils;
 
 namespace RuntimeLens.Integrations.EntityFrameworkCore;
 
@@ -46,7 +46,6 @@ public sealed class RuntimeLensDbCommandInterceptor : DbCommandInterceptor
 {
     private readonly IRuntimeLens _engine;
     private readonly EfCoreInstrumentationOptions _options;
-    private readonly ConcurrentDictionary<int, IDisposable> _suppressions = new();
 
     public RuntimeLensDbCommandInterceptor(IRuntimeLens engine, EfCoreInstrumentationOptions? options = null)
     {
@@ -56,13 +55,13 @@ public sealed class RuntimeLensDbCommandInterceptor : DbCommandInterceptor
 
     public override InterceptionResult<DbDataReader> ReaderExecuting(DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result)
     {
-        BeginSuppression(command);
+        Begin(command);
         return base.ReaderExecuting(command, eventData, result);
     }
 
     public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
     {
-        BeginSuppression(command);
+        Begin(command);
         return base.ReaderExecutingAsync(command, eventData, result, cancellationToken);
     }
 
@@ -80,13 +79,13 @@ public sealed class RuntimeLensDbCommandInterceptor : DbCommandInterceptor
 
     public override InterceptionResult<int> NonQueryExecuting(DbCommand command, CommandEventData eventData, InterceptionResult<int> result)
     {
-        BeginSuppression(command);
+        Begin(command);
         return base.NonQueryExecuting(command, eventData, result);
     }
 
     public override ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(DbCommand command, CommandEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
     {
-        BeginSuppression(command);
+        Begin(command);
         return base.NonQueryExecutingAsync(command, eventData, result, cancellationToken);
     }
 
@@ -104,13 +103,13 @@ public sealed class RuntimeLensDbCommandInterceptor : DbCommandInterceptor
 
     public override InterceptionResult<object> ScalarExecuting(DbCommand command, CommandEventData eventData, InterceptionResult<object> result)
     {
-        BeginSuppression(command);
+        Begin(command);
         return base.ScalarExecuting(command, eventData, result);
     }
 
     public override ValueTask<InterceptionResult<object>> ScalarExecutingAsync(DbCommand command, CommandEventData eventData, InterceptionResult<object> result, CancellationToken cancellationToken = default)
     {
-        BeginSuppression(command);
+        Begin(command);
         return base.ScalarExecutingAsync(command, eventData, result, cancellationToken);
     }
 
@@ -138,74 +137,52 @@ public sealed class RuntimeLensDbCommandInterceptor : DbCommandInterceptor
         return base.CommandFailedAsync(command, eventData, cancellationToken);
     }
 
-    private void BeginSuppression(DbCommand command)
+    public override void CommandCanceled(DbCommand command, CommandEndEventData eventData)
     {
-        if (!_options.SuppressDiagnosticSourceDuplicates) return;
-        var key = RuntimeHelpers.GetHashCode(command);
-        if (_suppressions.Count > 2048) _suppressions.Clear();
-        _suppressions[key] = RuntimeLensActivityContext.SuppressSqlDiagnosticListener();
+        RecordCommand(command, eventData, new OperationCanceledException("Database command was canceled."));
+        base.CommandCanceled(command, eventData);
     }
 
-    private void EndSuppression(DbCommand command)
+    public override Task CommandCanceledAsync(DbCommand command, CommandEndEventData eventData, CancellationToken cancellationToken = default)
     {
-        var key = RuntimeHelpers.GetHashCode(command);
-        if (_suppressions.TryRemove(key, out var disp))
-        {
-            disp.Dispose();
-        }
+        RecordCommand(command, eventData, new OperationCanceledException("Database command was canceled."));
+        return base.CommandCanceledAsync(command, eventData, cancellationToken);
+    }
+
+    private void Begin(DbCommand command)
+    {
+        // The built-in EF Core listener would report the same command a second time.
+        if (_options.SuppressDiagnosticSourceDuplicates) DiagnosticSourceListener.MarkIntercepted(command);
     }
 
     private void RecordCommand(DbCommand command, CommandEndEventData eventData, Exception? exception)
     {
         try
         {
-            EndSuppression(command);
-
-            var coreEngine = _engine as RuntimeLensEngine;
-            if (coreEngine != null && !coreEngine.Options.EnableSqlTracking)
-                return;
-
-            var durationMs = Math.Max(0.0, eventData.Duration.TotalMilliseconds);
-            var startUtc = eventData.StartTime.UtcDateTime;
-            var database = command.Connection?.Database ?? string.Empty;
-            var dataSource = command.Connection?.DataSource ?? string.Empty;
             var provider = eventData.Context?.Database.ProviderName ?? command.GetType().Namespace ?? "EntityFrameworkCore";
+            var durationMs = Math.Max(0.0, eventData.Duration.TotalMilliseconds);
+            var commandText = command.CommandText ?? string.Empty;
 
-            // Never log DbParameter values; mask SQL literals via IDataMasker
-            var rawSql = _options.CaptureCommandText ? (command.CommandText ?? string.Empty) : "[SQL capture disabled]";
-            var maskedSql = coreEngine != null ? coreEngine.Masker.MaskSql(rawSql) : rawSql;
-            var opName = string.IsNullOrEmpty(database) ? "EF Core SQL" : $"EF Core SQL ({database})";
-
-            using var scope = coreEngine != null
-                ? coreEngine.StartInternalScope(opName, "SQL", startUtc)
-                : _engine.StartScope(opName, "SQL");
-
-            scope.AddTag("db.system", provider);
-            scope.AddTag("db.name", database);
-            scope.AddTag("db.statement", maskedSql);
-            scope.AddTag("dependency.type", "SQL");
-            if (durationMs >= _options.SlowQueryThresholdMs) scope.AddTag("db.slow", "true");
-            if (exception != null) scope.TrackException(exception);
-
-            if (scope is RuntimeLensScope rlScope)
+            EfCoreTelemetry.Record(_engine, new SqlDiagnosticInfo
             {
-                rlScope.SetExplicitDuration(durationMs);
-                rlScope.SetSqlDetails(new SqlDiagnosticInfo
+                CommandText = _options.CaptureCommandText ? commandText : "[SQL capture disabled]",
+                CommandType = command.CommandType.ToString(),
+                DataSource = command.Connection?.DataSource ?? string.Empty,
+                Database = command.Connection?.Database ?? string.Empty,
+                Provider = provider,
+                DurationMs = durationMs,
+                IsSuccess = exception is null,
+                ErrorMessage = exception?.Message ?? string.Empty
+            }, eventData.StartTime.UtcDateTime, exception, span =>
+            {
+                if (durationMs >= _options.SlowQueryThresholdMs) span.Tags.Add(new DiagnosticTag("db.slow", "true"));
+                if (!_options.CaptureCommandText)
                 {
-                    CommandText = maskedSql,
-                    CommandType = command.CommandType.ToString(),
-                    DataSource = coreEngine != null ? coreEngine.Masker.MaskConnectionString(dataSource) : dataSource,
-                    Database = database,
-                    Provider = provider,
-                    IsTransaction = false,
-                    DurationMs = durationMs,
-                    IsSuccess = exception is null,
-                    ErrorMessage = exception?.Message ?? string.Empty
-                });
-            }
-
-            _engine.Metrics.Counter("db.efcore.queries", "count").Increment();
-            _engine.Metrics.Histogram("db.efcore.duration", "ms").Record(Math.Round(durationMs, 2));
+                    // The statement is hidden, but its verb and table still identify the query in aggregated views.
+                    span.Dependency = TelemetryNormalizer.ResolveDependency(span);
+                    if (span.Dependency != null) span.Dependency.Operation = SqlSummarizer.Summarize(commandText);
+                }
+            });
         }
         catch
         {
@@ -270,42 +247,42 @@ public sealed class RuntimeLensDbTransactionInterceptor : DbTransactionIntercept
 
         try
         {
-            var coreEngine = _engine as RuntimeLensEngine;
-            if (coreEngine != null && !coreEngine.Options.EnableSqlTracking) return;
-
-            var durationMs = Math.Max(0.0, eventData.Duration.TotalMilliseconds);
-            var database = transaction.Connection?.Database ?? string.Empty;
-            var provider = eventData.Context?.Database.ProviderName ?? "EntityFrameworkCore";
-
-            using var scope = coreEngine != null
-                ? coreEngine.StartInternalScope($"EF Core Transaction ({outcome})", "SQL", eventData.StartTime.UtcDateTime)
-                : _engine.StartScope($"EF Core Transaction ({outcome})", "SQL");
-
-            scope.AddTag("db.transaction.outcome", outcome);
-            scope.AddTag("db.system", provider);
-            if (exception != null) scope.TrackException(exception);
-
-            if (scope is RuntimeLensScope rlScope)
+            EfCoreTelemetry.Record(_engine, new SqlDiagnosticInfo
             {
-                rlScope.SetExplicitDuration(durationMs);
-                rlScope.SetSqlDetails(new SqlDiagnosticInfo
-                {
-                    CommandText = $"TRANSACTION {outcome}",
-                    CommandType = "Transaction",
-                    Database = database,
-                    Provider = provider,
-                    IsTransaction = true,
-                    DurationMs = durationMs,
-                    IsSuccess = exception is null && outcome != "FAILED",
-                    ErrorMessage = exception?.Message ?? string.Empty
-                });
-            }
-
-            _engine.Metrics.Histogram("db.efcore.transaction.duration", "ms").Record(Math.Round(durationMs, 2));
+                CommandText = $"TRANSACTION {outcome}",
+                CommandType = "Transaction",
+                Database = transaction.Connection?.Database ?? string.Empty,
+                Provider = eventData.Context?.Database.ProviderName ?? "EntityFrameworkCore",
+                IsTransaction = true,
+                DurationMs = Math.Max(0.0, eventData.Duration.TotalMilliseconds),
+                IsSuccess = exception is null,
+                ErrorMessage = exception?.Message ?? string.Empty
+            }, eventData.StartTime.UtcDateTime, exception, span =>
+            {
+                span.Kind = TelemetrySpanKind.Internal;
+                span.OperationName = $"SQL TRANSACTION {outcome}";
+                span.Tags.Add(new DiagnosticTag("db.transaction.outcome", outcome));
+            });
         }
         catch
         {
+            // Isolate telemetry failure from EF Core execution
         }
+    }
+}
+
+internal static class EfCoreTelemetry
+{
+    public static void Record(IRuntimeLens engine, SqlDiagnosticInfo details, DateTime startUtc, Exception? exception, Action<TraceSnapshot> enrich)
+    {
+        if (engine is not RuntimeLensEngine core || !core.Options.EnableSqlTracking || !core.CanCaptureDependency()) return;
+
+        DiagnosticSourceListener.CaptureSql(
+            core,
+            details,
+            startUtc,
+            exception != null ? DiagnosticExceptionInfo.FromException(exception) : null,
+            enrich: enrich);
     }
 }
 

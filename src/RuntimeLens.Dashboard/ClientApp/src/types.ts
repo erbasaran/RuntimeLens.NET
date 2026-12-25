@@ -1,5 +1,6 @@
 export type NavViewId =
   | 'overview'
+  | 'topology'
   | 'dashboards'
   | 'logs'
   | 'traces'
@@ -88,12 +89,6 @@ export interface RuntimeLensBootConfig {
   i18n: Record<string, Record<string, string>>;
 }
 
-declare global {
-  interface Window {
-    __RUNTIMELENS_CONFIG__?: RuntimeLensBootConfig;
-  }
-}
-
 export interface GlobalFilterState {
   range: TimeRangePreset;
   from: string;
@@ -117,26 +112,72 @@ export interface RuntimeInfo {
   cpuUsagePercent: number;
   gcHeapBytes: number;
   workingSetBytes: number;
-  privateMemoryBytes: number;
-  allocationRateBytesPerSec: number;
   gen0Collections: number;
   gen1Collections: number;
   gen2Collections: number;
-  lohSizeBytes: number;
   gcPauseTimePercentage: number;
   threadCount: number;
-  completionPortThreads: number;
   pendingWorkItems: number;
-  processExceptionCount: number;
   uptimeSeconds: number;
   frameworkDescription: string;
   osDescription: string;
   processorCount: number;
+  serviceName: string;
   storageMode: string;
   samplingRate: number;
 }
 
+export interface SeriesPoint {
+  timestampUtc: string;
+  count: number;
+  errorCount: number;
+  avgMs: number;
+  p50Ms: number;
+  p95Ms: number;
+  p99Ms: number;
+}
+
+export interface TimeSeries {
+  stepSeconds: number;
+  points: SeriesPoint[];
+}
+
+export interface OperationStats {
+  operationName: string;
+  category: string;
+  kind: string;
+  serviceName: string;
+  count: number;
+  rps: number;
+  errorCount: number;
+  errorRatePercent: number;
+  slowCount: number;
+  avgLatencyMs: number;
+  p50LatencyMs: number;
+  p95LatencyMs: number;
+  p99LatencyMs: number;
+  maxLatencyMs: number;
+  avgMemoryBytes: number;
+  impactPercent: number;
+}
+
+export interface Dimensions {
+  services: string[];
+  environments: string[];
+  instances: string[];
+  categories: string[];
+}
+
+export interface StatusResponse {
+  version: string;
+  storageMode: string;
+  activeAlerts: number;
+  dimensions: Dimensions;
+}
+
 export interface OverviewResponse {
+  fromUtc: string;
+  toUtc: string;
   totalTraces: number;
   successCount: number;
   rps: number;
@@ -146,84 +187,115 @@ export interface OverviewResponse {
   p99LatencyMs: number;
   maxLatencyMs: number;
   activeAlerts: number;
-  memoryAllocatedBytes: number;
   errorCount: number;
   errorRatePercent: number;
   exceptionCount: number;
   slowCount: number;
   slowThresholdMs: number;
-  categoryBreakdown: Array<{
-    category: string;
-    count: number;
-    avgLatencyMs: number;
-    errorCount: number;
-  }>;
-  topSlowOperations: Array<{
-    operationName: string;
-    category: string;
-    count: number;
+  previous: {
+    totalTraces: number;
+    rps: number;
     avgLatencyMs: number;
     p95LatencyMs: number;
-    maxLatencyMs: number;
     errorCount: number;
-    avgMemoryBytes: number;
-  }>;
-  topBusiestOperations: Array<{
-    operationName: string;
-    category: string;
-    count: number;
-    avgLatencyMs: number;
-    p95LatencyMs: number;
-    maxLatencyMs: number;
-    errorCount: number;
-    avgMemoryBytes: number;
-  }>;
-  recentTimeline: Array<{
-    traceId: string;
-    spanId: string;
-    operationName: string;
-    category: string;
-    startTimestampUtc: string;
-    durationMs: number;
-    memoryAllocatedBytes: number;
-    hasError: boolean;
-    isSlow: boolean;
-  }>;
-  recentErrors: Array<{
-    traceId: string;
-    spanId: string;
-    operationName: string;
-    exceptionType: string;
-    message: string;
-    timestampUtc: string;
-  }>;
+    errorRatePercent: number;
+  } | null;
+  series: TimeSeries;
+  categoryBreakdown: Array<{ category: string; count: number; avgLatencyMs: number; errorCount: number }>;
+  topSlowOperations: OperationStats[];
+  topBusiestOperations: OperationStats[];
+  recentErrors: TraceListItem[];
   recentAlerts: AlertItem[];
   runtime: RuntimeInfo;
   pipelineStats: PipelineStats;
-  dimensions: {
-    services: string[];
-    environments: string[];
-    instances: string[];
-  };
+}
+
+export type HealthState = 'healthy' | 'warning' | 'critical' | 'idle';
+
+export interface TopologyNode {
+  id: string;
+  /** "clients", "service", or a dependency type. */
+  type: string;
+  system: string;
+  label: string;
+  target: string;
+  status: HealthState;
+  count: number;
+  rps: number;
+  errorCount: number;
+  errorRatePercent: number;
+  avgLatencyMs: number;
+  p95LatencyMs: number;
+  instanceCount: number;
+  activeAlerts: number;
+  environments: string[];
+  operations: OperationStats[];
+  series: SeriesPoint[];
+}
+
+export interface TopologyEdge {
+  id: string;
+  source: string;
+  target: string;
+  type: string;
+  status: HealthState;
+  /** Null when the connection is known but its calls cannot be attributed. */
+  count: number | null;
+  rps: number;
+  errorCount: number;
+  errorRatePercent: number;
+  avgLatencyMs: number;
+  p95LatencyMs: number;
+}
+
+export interface TopologyResponse {
+  fromUtc: string;
+  toUtc: string;
+  nodes: TopologyNode[];
+  edges: TopologyEdge[];
+  hiddenNodeCount: number;
 }
 
 export interface PagedResult<T> {
   items: T[];
   totalCount: number;
+  /** The store stopped counting; there are at least this many entries. */
+  isTotalCapped?: boolean;
   page: number;
   pageSize: number;
   totalPages: number;
 }
 
-export interface DiagnosticTag {
-  key: string;
-  value: string;
+export interface DependencyInfo {
+  system: string;
+  type: string;
+  target: string;
+  name: string;
 }
 
-export interface DiagnosticMetric {
-  name: string;
-  value: number;
-  unit: string;
+export interface TraceListItem {
+  traceId: string;
+  spanId: string;
+  parentSpanId: string;
+  operationName: string;
+  endpoint: string;
+  category: string;
+  kind: string;
+  isEntry: boolean;
+  serviceName: string;
+  environment: string;
+  instanceId: string;
+  httpStatusCode: number | null;
+  startTimestampUtc: string;
+  durationMs: number;
+  memoryAllocatedBytes: number;
+  hasError: boolean;
+  isSlow: boolean;
+  dependency: DependencyInfo | null;
+  /** Statement, address, command, or destination of the call. */
+  detail: string;
+  exceptionType: string;
+  errorMessage: string;
 }
 
 export interface ExceptionInfo {
@@ -231,6 +303,7 @@ export interface ExceptionInfo {
   message: string;
   stackTrace?: string;
   source?: string;
+  innerException?: ExceptionInfo | null;
 }
 
 export interface CallTreeNode {
@@ -250,6 +323,7 @@ export interface TraceSnapshot {
   parentSpanId?: string;
   operationName: string;
   category: string;
+  kind?: string;
   serviceName?: string;
   environment?: string;
   instanceId?: string;
@@ -264,13 +338,16 @@ export interface TraceSnapshot {
   threadId: number;
   threadName?: string;
   exception?: ExceptionInfo | null;
+  dependency?: DependencyInfo | null;
   sqlDetails?: {
     commandText: string;
     database: string;
     provider: string;
+    dataSource?: string;
     durationMs: number;
     isSuccess: boolean;
     isTransaction: boolean;
+    rowsAffected?: number | null;
     errorMessage?: string;
   } | null;
   httpDetails?: {
@@ -293,14 +370,26 @@ export interface TraceSnapshot {
     isTimeout: boolean;
     errorMessage?: string;
   } | null;
+  messagingDetails?: {
+    system: string;
+    operation: string;
+    destination: string;
+    server?: string;
+    messageId?: string;
+    consumerGroup?: string;
+    errorMessage?: string;
+  } | null;
   callTree?: CallTreeNode | null;
-  tags: DiagnosticTag[];
-  metrics: DiagnosticMetric[];
+  tags: Array<{ key: string; value: string }>;
+  metrics: Array<{ name: string; value: number; unit: string }>;
   logs: string[];
   baggage?: Record<string, string>;
 }
 
 export interface TraceDetail extends TraceSnapshot {
+  hasError: boolean;
+  isEntry: boolean;
+  totalSpanCount: number;
   spans: TraceSnapshot[];
   correlatedLogs: LogRecord[];
 }
@@ -322,147 +411,132 @@ export interface LogRecord {
   properties?: Record<string, string>;
 }
 
+export type EndpointStats = Omit<OperationStats, 'operationName'> & { endpoint: string };
+
 export interface ApmResponse {
   totalRequests: number;
-  statusDistribution: {
-    s2xx: number;
-    s3xx: number;
-    s4xx: number;
-    s5xx: number;
-  };
-  endpoints: Array<{
-    endpoint: string;
-    category: string;
-    count: number;
-    rps: number;
-    errorCount: number;
-    errorRatePercent: number;
-    slowCount: number;
-    avgLatencyMs: number;
-    p50LatencyMs: number;
-    p95LatencyMs: number;
-    p99LatencyMs: number;
-    maxLatencyMs: number;
-    avgMemoryBytes: number;
-  }>;
+  rps: number;
+  avgLatencyMs: number;
+  p50LatencyMs: number;
+  p95LatencyMs: number;
+  p99LatencyMs: number;
+  errorRatePercent: number;
+  statusDistribution: { s2xx: number; s3xx: number; s4xx: number; s5xx: number };
+  series: TimeSeries;
+  endpoints: EndpointStats[];
+}
+
+export interface DependencyStats {
+  id: string;
+  type: string;
+  system: string;
+  target: string;
+  name: string;
+  count: number;
+  rps: number;
+  errorCount: number;
+  errorRatePercent: number;
+  slowCount: number;
+  avgLatencyMs: number;
+  p95LatencyMs: number;
+  maxLatencyMs: number;
+  impactPercent: number;
+  services: string[];
+  operations: OperationStats[];
 }
 
 export interface DependenciesResponse {
-  database: {
+  types: Array<{
+    type: string;
     count: number;
     errorCount: number;
+    errorRatePercent: number;
     slowCount: number;
-    avgDurationMs: number;
-    items: Array<{
-      traceId: string;
-      spanId: string;
-      operationName: string;
-      commandText: string;
-      database: string;
-      provider: string;
-      isTransaction: boolean;
-      durationMs: number;
-      isSuccess: boolean;
-      errorMessage: string;
-      timestampUtc: string;
-    }>;
-  };
-  redis: {
-    count: number;
-    errorCount: number;
-    slowCount: number;
-    avgDurationMs: number;
-    items: Array<{
-      traceId: string;
-      spanId: string;
-      command: string;
-      key: string;
-      endpoint: string;
-      durationMs: number;
-      isSuccess: boolean;
-      isTimeout: boolean;
-      errorMessage: string;
-      timestampUtc: string;
-    }>;
-  };
-  outgoingHttp: {
-    count: number;
-    errorCount: number;
-    avgDurationMs: number;
-    items: Array<{
-      traceId: string;
-      spanId: string;
-      method: string;
-      host: string;
-      url: string;
-      statusCode: number;
-      durationMs: number;
-      isTimeout: boolean;
-      errorMessage: string;
-      timestampUtc: string;
-    }>;
-  };
+    slowThresholdMs: number;
+    avgLatencyMs: number;
+    p95LatencyMs: number;
+  }>;
+  series: TimeSeries;
+  dependencies: DependencyStats[];
 }
 
 export interface MetricPoint {
-  timestampUtc: string;
   name: string;
   type: string;
   value: number;
   unit: string;
   serviceName?: string;
-  tags?: Record<string, string>;
+  instanceId?: string;
 }
 
 export interface MetricsResponse {
   names: string[];
   selected: string;
+  unit: string;
+  type: string | null;
   latest: MetricPoint[];
-  series: MetricPoint[];
+  series: Array<{ label: string; latest: number; points: Array<{ timestampUtc: string; value: number }> }>;
 }
 
-export interface RuntimeSnapshot {
+export interface RuntimePoint {
   timestampUtc: string;
   cpuUsagePercent: number;
   workingSetBytes: number;
-  privateMemoryBytes: number;
   managedHeapBytes: number;
   allocationRateBytesPerSec: number;
+  gcPauseTimePercentage: number;
   gen0Collections: number;
   gen1Collections: number;
   gen2Collections: number;
-  lohSizeBytes: number;
-  gcPauseTimePercentage: number;
   threadPoolWorkerThreads: number;
-  threadPoolCompletionPortThreads: number;
   threadPoolQueueLength: number;
   exceptionCount: number;
+}
+
+export interface RuntimeSnapshot extends RuntimePoint {
+  serviceName: string;
+  environment: string;
+  instanceId: string;
+  privateMemoryBytes: number;
+  lohSizeBytes: number;
+  threadPoolCompletionPortThreads: number;
   uptimeSeconds: number;
   frameworkDescription: string;
   osDescription: string;
   processorCount: number;
 }
 
+export interface RuntimeInstance {
+  latest: RuntimeSnapshot;
+  /** The process that serves this page. */
+  isHost: boolean;
+  history: RuntimePoint[];
+}
+
 export interface RuntimeResponse {
-  live: RuntimeSnapshot;
-  history: RuntimeSnapshot[];
+  instances: RuntimeInstance[];
 }
 
 export interface ExceptionsResponse {
   totalExceptions: number;
+  series: TimeSeries;
   groups: Array<{
     exceptionType: string;
     count: number;
-    lastSeenUtc: string;
-    latestMessage: string;
+    services: string[];
     affectedEndpoints: string[];
+    lastSeenUtc: string | null;
+    latestMessage: string;
     latestTraceId: string;
+    latestSpanId: string;
   }>;
   occurrences: Array<{
     traceId: string;
     spanId: string;
+    serviceName: string;
     operationName: string;
     endpoint: string;
+    category: string;
     type: string;
     message: string;
     stackTrace?: string;
@@ -478,6 +552,7 @@ export interface AlertItem {
   severity: string;
   state: string;
   traceId?: string;
+  operationName?: string;
   serviceName?: string;
   triggerValue?: number;
   thresholdValue?: number;
@@ -496,8 +571,10 @@ export interface AlertRuleDefinition {
   conditionType: string;
   operator: string;
   threshold: number;
+  criticalThreshold?: number | null;
   consecutiveFailures: number;
-  cooldownSeconds: number;
+  cooldown?: string;
+  cooldownSeconds?: number;
   metricName?: string;
 }
 
@@ -702,6 +779,12 @@ export interface PublicDashboardMeta {
   widgets: PublicDashboardWidgetMeta[];
 }
 
+/** Results of all widgets of a shared dashboard. A widget that could not be loaded has none. */
+export interface PublicDashboardResults {
+  range: string;
+  results: Record<string, WidgetQueryResult | null>;
+}
+
 export interface WidgetSeriesPoint {
   label: string;
   value: number;
@@ -726,7 +809,10 @@ export interface SettingsResponse {
   serviceName: string;
   environment: string;
   instanceId: string;
+  version: string;
   features: Record<string, boolean>;
+  sampling: { rate: number };
+  collector: { sentBatches: number; droppedBatches: number; queuedBatches: number; lastSuccessUtc: string | null; lastError: string } | null;
   pipeline: {
     queueCapacity: number;
     batchSize: number;
@@ -796,30 +882,21 @@ export interface CompareResponse {
     gen2Delta: number;
     hasExceptionChange: boolean;
   };
-  baseTrace: {
-    traceId: string;
-    spanId: string;
-    operationName: string;
-    category: string;
-    durationMs: number;
-    memoryAllocatedBytes: number;
-    gen0Collections: number;
-    gen1Collections: number;
-    gen2Collections: number;
-    hasError: boolean;
-    startTimestampUtc: string;
-  };
-  targetTrace: {
-    traceId: string;
-    spanId: string;
-    operationName: string;
-    category: string;
-    durationMs: number;
-    memoryAllocatedBytes: number;
-    gen0Collections: number;
-    gen1Collections: number;
-    gen2Collections: number;
-    hasError: boolean;
-    startTimestampUtc: string;
-  };
+  baseTrace: CompareSide;
+  targetTrace: CompareSide;
+}
+
+export interface CompareSide {
+  traceId: string;
+  spanId: string;
+  operationName: string;
+  serviceName: string;
+  category: string;
+  durationMs: number;
+  memoryAllocatedBytes: number;
+  gen0Collections: number;
+  gen1Collections: number;
+  gen2Collections: number;
+  hasError: boolean;
+  startTimestampUtc: string;
 }
